@@ -15,7 +15,14 @@ def connect():
     if DB_URL:
         import psycopg
         from psycopg.rows import dict_row
-        return psycopg.connect(DB_URL, row_factory=dict_row)
+        conn = psycopg.connect(DB_URL, row_factory=dict_row)
+        try:
+            # Keep upgraded tables isolated; never alter the legacy public schema.
+            conn.execute("SET LOCAL search_path TO skblast")
+        except Exception:
+            conn.close()
+            raise
+        return conn
     c=sqlite3.connect(SQLITE);c.row_factory=sqlite3.Row;return c
 
 def sql(q):return q.replace('?', '%s') if DB_URL else q
@@ -1126,7 +1133,7 @@ def telegram_inbox():
 @admin_only
 def inbox_settings():
     if request.method=='POST':
-        app.logger.info('sender_post_received user_id=%s content_type=%s',uid,request.content_type)
+        app.logger.info('inbox_settings_post user_id=%s content_type=%s',session.get('uid'),request.content_type)
         verify_csrf()
         action=request.form.get('action','')
         if action=='settings':
