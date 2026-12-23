@@ -1,0 +1,1230 @@
+import os, sqlite3, secrets, csv, io, re, json, urllib.request, urllib.error, hmac
+from datetime import datetime, timezone, time as clock_time
+from zoneinfo import ZoneInfo
+from functools import wraps
+from flask import Flask, request, session, redirect, url_for, flash, render_template_string, Response, abort, jsonify
+from werkzeug.security import generate_password_hash, check_password_hash
+
+app=Flask(__name__)
+app.secret_key=os.environ.get('SECRET_KEY') or secrets.token_hex(32)
+app.config.update(SESSION_COOKIE_HTTPONLY=True,SESSION_COOKIE_SAMESITE='Lax',SESSION_COOKIE_SECURE=os.environ.get('RENDER')=='true',MAX_CONTENT_LENGTH=2*1024*1024)
+DB_URL=os.environ.get('DATABASE_URL','')
+SQLITE=os.environ.get('SQLITE_PATH','/tmp/wa_sender.db')
+
+def connect():
+    if DB_URL:
+        import psycopg
+        from psycopg.rows import dict_row
+        return psycopg.connect(DB_URL, row_factory=dict_row)
+    c=sqlite3.connect(SQLITE);c.row_factory=sqlite3.Row;return c
+
+def sql(q):return q.replace('?', '%s') if DB_URL else q
+
+def query(q,args=(),one=False):
+    with connect() as c:
+        cur=c.execute(sql(q),args)
+        if q.lstrip().upper().startswith('SELECT'):
+            result=cur.fetchone() if one else cur.fetchall()
+            return dict(result) if one and result else ([dict(x) for x in result] if not one else None)
+        c.commit()
+
+def init():
+    stmts=[
+    'CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, username TEXT UNIQUE NOT NULL, password_hash TEXT NOT NULL, role TEXT NOT NULL, created_at TEXT NOT NULL, referral_code TEXT, own_referral_code TEXT, referred_by_user_id INTEGER)',
+    'CREATE TABLE IF NOT EXISTS senders (id INTEGER PRIMARY KEY, user_id INTEGER UNIQUE NOT NULL, display_name TEXT NOT NULL, phone TEXT, consent INTEGER NOT NULL DEFAULT 0, consent_at TEXT, revoked_at TEXT, connection_status TEXT NOT NULL DEFAULT \'not_connected\', deleted_at TEXT)',
+    'CREATE TABLE IF NOT EXISTS wa_sessions (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, label TEXT NOT NULL, phone TEXT, created_at TEXT NOT NULL)',
+    'CREATE TABLE IF NOT EXISTS contacts (id INTEGER PRIMARY KEY, name TEXT NOT NULL, phone TEXT UNIQUE NOT NULL, opted_in INTEGER NOT NULL DEFAULT 0, source TEXT, opted_out INTEGER NOT NULL DEFAULT 0, tariff_id INTEGER)',
+    'CREATE TABLE IF NOT EXISTS tariffs (id INTEGER PRIMARY KEY, name TEXT NOT NULL, fee INTEGER NOT NULL, active INTEGER NOT NULL DEFAULT 1)',
+    'CREATE TABLE IF NOT EXISTS campaigns (id INTEGER PRIMARY KEY, title TEXT NOT NULL, message TEXT NOT NULL, created_by INTEGER NOT NULL, created_at TEXT NOT NULL, status TEXT NOT NULL DEFAULT \'draft\')',
+    'CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)',
+    'CREATE TABLE IF NOT EXISTS deliveries (id INTEGER PRIMARY KEY, contact_id INTEGER NOT NULL, sender_id INTEGER NOT NULL, message TEXT NOT NULL, status TEXT NOT NULL, fee INTEGER NOT NULL, created_at TEXT NOT NULL, provider_id TEXT)',
+    'CREATE TABLE IF NOT EXISTS audit_logs (id INTEGER PRIMARY KEY, actor INTEGER, action TEXT NOT NULL, details TEXT, created_at TEXT NOT NULL)',
+    'CREATE TABLE IF NOT EXISTS payout_accounts (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, method TEXT NOT NULL, provider TEXT NOT NULL, account_number TEXT NOT NULL, account_name TEXT NOT NULL, created_at TEXT NOT NULL)',
+    'CREATE TABLE IF NOT EXISTS worker_earnings (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, amount INTEGER NOT NULL, note TEXT NOT NULL, created_at TEXT NOT NULL)',
+    'CREATE TABLE IF NOT EXISTS withdrawals (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, payout_account_id INTEGER NOT NULL, amount INTEGER NOT NULL, status TEXT NOT NULL DEFAULT \'pending\', requested_at TEXT NOT NULL, processed_at TEXT, processed_by INTEGER, admin_note TEXT)'
+    ,'CREATE TABLE IF NOT EXISTS message_acks (provider_id TEXT PRIMARY KEY, ack INTEGER NOT NULL, received_at TEXT NOT NULL)'
+    ,'CREATE TABLE IF NOT EXISTS credited_messages (provider_id TEXT PRIMARY KEY, sender_id INTEGER NOT NULL, amount INTEGER NOT NULL, credited_at TEXT NOT NULL)',
+    'CREATE TABLE IF NOT EXISTS telegram_chats (id INTEGER PRIMARY KEY, chat_id TEXT UNIQUE NOT NULL, username TEXT, full_name TEXT, last_message TEXT, last_at TEXT, unread INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT \'open\')',
+    'CREATE TABLE IF NOT EXISTS telegram_messages (id INTEGER PRIMARY KEY, chat_id TEXT NOT NULL, direction TEXT NOT NULL, text TEXT NOT NULL, created_at TEXT NOT NULL, update_id TEXT UNIQUE)',
+    'CREATE TABLE IF NOT EXISTS inbox_replies (id INTEGER PRIMARY KEY, title TEXT NOT NULL, trigger_text TEXT, message TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1, kind TEXT NOT NULL DEFAULT \'quick\')',
+    'CREATE TABLE IF NOT EXISTS password_reset_logs (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, admin_id INTEGER NOT NULL, created_at TEXT NOT NULL)']
+    if DB_URL:stmts=[x.replace('INTEGER PRIMARY KEY','SERIAL PRIMARY KEY') for x in stmts]
+    with connect() as c:
+        for stmt in stmts:c.execute(stmt)
+        # Migrate existing installations without deleting users or other data.
+        if DB_URL:
+            c.execute('ALTER TABLE users ADD COLUMN IF NOT EXISTS referral_code TEXT')
+            c.execute('ALTER TABLE users ADD COLUMN IF NOT EXISTS own_referral_code TEXT')
+            c.execute('ALTER TABLE users ADD COLUMN IF NOT EXISTS referred_by_user_id INTEGER')
+            c.execute('ALTER TABLE users ADD COLUMN IF NOT EXISTS telegram_username TEXT')
+            c.execute('ALTER TABLE users ADD COLUMN IF NOT EXISTS must_change_password INTEGER NOT NULL DEFAULT 0')
+            c.execute('ALTER TABLE contacts ADD COLUMN IF NOT EXISTS tariff_id INTEGER')
+            c.execute('ALTER TABLE senders ADD COLUMN IF NOT EXISTS deleted_at TEXT')
+        else:
+            cols=[row[1] for row in c.execute('PRAGMA table_info(users)').fetchall()]
+            if 'referral_code' not in cols:
+                c.execute('ALTER TABLE users ADD COLUMN referral_code TEXT')
+            if 'own_referral_code' not in cols:c.execute('ALTER TABLE users ADD COLUMN own_referral_code TEXT')
+            if 'referred_by_user_id' not in cols:c.execute('ALTER TABLE users ADD COLUMN referred_by_user_id INTEGER')
+            if 'telegram_username' not in cols:c.execute('ALTER TABLE users ADD COLUMN telegram_username TEXT')
+            if 'must_change_password' not in cols:c.execute('ALTER TABLE users ADD COLUMN must_change_password INTEGER NOT NULL DEFAULT 0')
+            sender_cols=[row[1] for row in c.execute('PRAGMA table_info(senders)').fetchall()]
+            if 'deleted_at' not in sender_cols:c.execute('ALTER TABLE senders ADD COLUMN deleted_at TEXT')
+            contact_cols=[row[1] for row in c.execute('PRAGMA table_info(contacts)').fetchall()]
+            if 'tariff_id' not in contact_cols:c.execute('ALTER TABLE contacts ADD COLUMN tariff_id INTEGER')
+        c.commit()
+    if not query('SELECT id FROM tariffs LIMIT 1',one=True):
+        old=query('SELECT value FROM settings WHERE key=?',('message_fee',),True)
+        query('INSERT INTO tariffs (name,fee,active) VALUES (?,?,1)',('Tarif Reguler',int(old['value']) if old else 700))
+    admin=os.environ.get('ADMIN_USERNAME','admin')
+    if not query('SELECT id FROM users WHERE username=?',(admin,),True):
+        password=os.environ.get('ADMIN_PASSWORD')
+        if not password:raise RuntimeError('Set ADMIN_PASSWORD environment variable before starting.')
+        query('INSERT INTO users (username,password_hash,role,created_at) VALUES (?,?,?,?)',(admin,generate_password_hash(password),'admin',now()))
+
+def now():return datetime.now(timezone.utc).isoformat(timespec='seconds')
+def audit(action,detail=''):
+    query('INSERT INTO audit_logs (actor,action,details,created_at) VALUES (?,?,?,?)',(session.get('uid'),action,detail,now()))
+
+def login_required(fn):
+    @wraps(fn)
+    def inner(*a,**kw):
+        if not session.get('uid'):return redirect(url_for('login'))
+        return fn(*a,**kw)
+    return inner
+
+def admin_only(fn):
+    @wraps(fn)
+    @login_required
+    def inner(*a,**kw):
+        if session.get('role')!='admin':abort(403)
+        return fn(*a,**kw)
+    return inner
+
+BASE='''<!doctype html>
+<html lang="{{ ui_lang }}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#0a0a0a"><meta name="description" content="SKBLAST — Smart Sender Management">
+<link rel="icon" type="image/svg+xml" href="{{ url_for('static',filename='waflux-icon.svg') }}">
+<link rel="stylesheet" href="{{ url_for('static',filename='style.css') }}">
+<title>SKBLAST | Smart Sender Management</title></head>
+<body class="{{ 'guest' if not session.uid else 'signed-in' }}">
+<div class="ambient ambient-one" aria-hidden="true"></div><div class="ambient ambient-two" aria-hidden="true"></div>
+<div class="sparkles" aria-hidden="true"></div><div class="royal-art" aria-hidden="true"></div>
+<div class="app-shell"><header class="topbar"><nav aria-label="Navigasi utama">
+<a class="brand" href="{{url_for('dashboard') if session.uid else url_for('login')}}" aria-label="SKBLAST Beranda">
+<img src="{{ url_for('static',filename='waflux-icon.svg') }}" alt="" width="54" height="54">
+<span class="brand-copy"><strong>SK<span>BLAST</span></strong><small>SMART SENDER MANAGEMENT</small></span></a>
+<button class="mobile-menu-toggle" type="button" aria-expanded="false" aria-controls="main-navigation" aria-label="{{ 'Buka menu' if ui_lang=='id' else 'Open menu' }}"><span aria-hidden="true">☰</span> <span>{{ 'Menu' if ui_lang=='id' else 'Menu' }}</span></button>
+<div class="navlinks" id="main-navigation">
+{% if session.uid %}<a class="{{ 'is-active' if request.endpoint=='dashboard' else '' }}" {% if request.endpoint=='dashboard' %}aria-current="page"{% endif %} href="{{url_for('dashboard')}}">{{ ui_text['Dashboard'] }}</a>
+{% if session.role=='admin' %}<a class="{{ 'is-active' if request.endpoint=='campaigns' else '' }}" {% if request.endpoint=='campaigns' %}aria-current="page"{% endif %} href="{{url_for('campaigns')}}">{{ ui_text['Kampanye'] }}</a><a class="{{ 'is-active' if request.endpoint=='deliveries_view' else '' }}" {% if request.endpoint=='deliveries_view' %}aria-current="page"{% endif %} href="{{url_for('deliveries_view')}}">{{ ui_text['Pengiriman'] }}</a><a class="{{ 'is-active' if request.endpoint=='tariff' else '' }}" {% if request.endpoint=='tariff' %}aria-current="page"{% endif %} href="{{url_for('tariff')}}">{{ ui_text['Tarif Pesan'] }}</a><a class="{{ 'is-active' if request.endpoint=='database_pusat' else '' }}" {% if request.endpoint=='database_pusat' %}aria-current="page"{% endif %} href="{{url_for('database_pusat')}}">{{ ui_text['Database Pusat'] }}</a><a class="{{ 'is-active' if request.endpoint=='audit_view' else '' }}" {% if request.endpoint=='audit_view' %}aria-current="page"{% endif %} href="{{url_for('audit_view')}}">{{ ui_text['Audit'] }}</a><a class="{{ 'is-active' if request.endpoint=='telegram_inbox' else '' }}" {% if request.endpoint=='telegram_inbox' %}aria-current="page"{% endif %} href="{{url_for('telegram_inbox')}}">{{ ui_text['Telegram Inbox'] }} <span id="tg-nav-count" class="wd-nav-count" hidden></span></a><a class="{{ 'is-active' if request.endpoint=='inbox_settings' else '' }}" {% if request.endpoint=='inbox_settings' %}aria-current="page"{% endif %} href="{{url_for('inbox_settings')}}">{{ ui_text['Setting Inbox'] }}</a><a class="{{ 'is-active' if request.endpoint=='referral_admin' else '' }}" {% if request.endpoint=='referral_admin' %}aria-current="page"{% endif %} href="{{url_for('referral_admin')}}">Referral Partner</a><a class="{{ 'is-active' if request.endpoint=='member_admin' else '' }}" {% if request.endpoint=='member_admin' %}aria-current="page"{% endif %} href="{{url_for('member_admin')}}">{{ ui_text['Member'] }}</a><a class="{{ 'is-active' if request.endpoint=='withdraw_admin' else '' }}" {% if request.endpoint=='withdraw_admin' %}aria-current="page"{% endif %} href="{{url_for('withdraw_admin')}}">{{ ui_text['Withdraw'] }} <span id="wd-nav-count" class="wd-nav-count" hidden></span></a>
+{% else %}<a class="{{ 'is-active' if request.endpoint=='sender' else '' }}" {% if request.endpoint=='sender' %}aria-current="page"{% endif %} href="{{url_for('sender')}}">{{ ui_text['Sender Saya'] }}</a><a class="{{ 'is-active' if request.endpoint=='member_tariff' else '' }}" {% if request.endpoint=='member_tariff' %}aria-current="page"{% endif %} href="{{url_for('member_tariff')}}">Tarif Pesan</a><a class="{{ 'is-active' if request.endpoint=='withdraw_worker' else '' }}" {% if request.endpoint=='withdraw_worker' %}aria-current="page"{% endif %} href="{{url_for('withdraw_worker')}}">{{ ui_text['Withdraw'] }}</a>{% endif %}
+<a class="nav-logout" href="{{url_for('logout')}}">{{ ui_text['Keluar'] }}</a>
+{% else %}<a class="{{ 'is-active' if request.endpoint=='login' else '' }}" {% if request.endpoint=='login' %}aria-current="page"{% endif %} href="{{url_for('login')}}">{{ ui_text['Masuk'] }}</a><a class="{{ 'is-active' if request.endpoint=='register' else '' }}" {% if request.endpoint=='register' %}aria-current="page"{% endif %} href="{{url_for('register')}}">{{ ui_text['Daftar'] }}</a>{% endif %}
+</div>
+{% if session.uid %}<form class="nav-language" action="{{url_for('set_language')}}" method="post"><input type="hidden" name="csrf_token" value="{{csrf_token()}}"><label for="ui-language">{{ 'Bahasa' if ui_lang=='id' else 'Language' }}</label><select id="ui-language" name="language" onchange="this.form.submit()" aria-label="{{ 'Pilih bahasa' if ui_lang=='id' else 'Choose language' }}"><option value="id" {% if ui_lang=='id' %}selected{% endif %}>🇮🇩 Indonesia</option><option value="en" {% if ui_lang=='en' %}selected{% endif %}>🇬🇧 English</option></select></form>{% endif %}
+</nav></header>
+<script>document.addEventListener("DOMContentLoaded",function(){const b=document.querySelector(".mobile-menu-toggle"),n=document.getElementById("main-navigation");if(!b||!n)return;b.addEventListener("click",function(){const open=b.getAttribute("aria-expanded")!=="true";b.setAttribute("aria-expanded",String(open));n.classList.toggle("mobile-open",open)});document.addEventListener("keydown",function(e){if(e.key==="Escape"){b.setAttribute("aria-expanded","false");n.classList.remove("mobile-open")}})});</script>
+<main><div class="welcome-banner"><div><span class="welcome-eyebrow">✦ SKBLAST ROYAL EXPERIENCE</span><h1>{{ 'Selamat Datang di' if ui_lang=='id' else 'Welcome to' }} <em>SKBLAST</em></h1><p>Smart Sender Management · Connect • Send • Earn</p></div><div class="welcome-orb" aria-hidden="true"><img src="/static/waflux-icon.svg" alt=""></div></div><div class="page-kicker">✦ SKBLAST · SECURE MANAGEMENT PORTAL</div>
+{% for m in get_flashed_messages() %}<div class="flash">{{m}}</div>{% endfor %}
+{{content|safe}}</main>
+<footer class="footer"><span>✦ SKBLAST</span> · Smart Sender Management <span class="footer-dot">◆</span> Secure Workspace</footer></div>
+{% if session.uid and session.role=='admin' %}<div id="wd-toast" class="wd-toast" hidden role="status"><strong>🔔 Permintaan Withdraw Baru</strong><div id="wd-toast-text"></div><a href="{{url_for('withdraw_admin')}}">Lihat permintaan →</a><button type="button" onclick="document.getElementById('wd-toast').hidden=true">Tutup</button></div><script>
+(function(){let initialized=false,last=0;async function checkWithdraw(){try{const r=await fetch('/api/admin/withdraw-pending',{cache:'no-store'});if(!r.ok)return;const d=await r.json();const badge=document.getElementById('wd-nav-count');badge.hidden=!d.count;badge.textContent=d.count;if(initialized && d.latest_id>last){const t=document.getElementById('wd-toast');document.getElementById('wd-toast-text').textContent=d.count+' permintaan menunggu diproses';t.hidden=false;try{const AC=window.AudioContext||window.webkitAudioContext;if(AC){const c=new AC();const o=c.createOscillator(),g=c.createGain();o.connect(g);g.connect(c.destination);o.frequency.value=880;g.gain.value=.04;o.start();o.stop(c.currentTime+.16);o.onended=()=>c.close()}}catch(e){}}last=Math.max(last,d.latest_id);initialized=true;}catch(e){}}checkWithdraw();setInterval(checkWithdraw,12000)})();</script>{% endif %}
+{% if cs_telegram or cs_whatsapp %}<div class="cs-floating"><button type="button" class="cs-launch" id="cs-toggle" onclick="document.getElementById('cs-pop').hidden=!document.getElementById('cs-pop').hidden" aria-label="Customer Service">🎧</button><div id="cs-pop" class="cs-pop" hidden><h3>🎧 SKBLAST Customer Service</h3><p>Butuh bantuan? Hubungi kami.</p>{% if cs_telegram %}<a target="_blank" rel="noopener noreferrer" href="https://t.me/{{cs_telegram}}">✈️ Telegram</a>{% endif %}{% if cs_whatsapp %}<a target="_blank" rel="noopener noreferrer" href="https://wa.me/{{cs_whatsapp}}">💬 WhatsApp</a>{% endif %}</div></div>{% endif %}
+{% if session.uid and session.role=='admin' %}<script>(function(){let last=0;async function poll(){try{let r=await fetch('/api/admin/telegram-unread');if(!r.ok)return;let d=await r.json();let b=document.getElementById('tg-nav-count');if(b){b.hidden=!d.unread;b.textContent=d.unread}if(last&&d.latest_id>last){let n=document.createElement('div');n.className='tg-alert';n.textContent='🔔 Pesan Telegram baru masuk';n.onclick=()=>location.href='/admin/telegram';document.body.appendChild(n);setTimeout(()=>n.remove(),7000)}last=d.latest_id}catch(e){}}poll();setInterval(poll,10000)})();</script>{% endif %}
+<script>
+/* SKBLAST bilingual interface: translate rendered labels, not user-entered content. */
+(function(){
+ const lang={{ ui_lang|tojson }};
+ const terms={{ translation_terms|tojson }};
+ if(lang!=='en')return;
+ const skip='script,style,textarea,code,pre,option,[contenteditable],.user-content,.message-body';
+ function convert(s){const t=s.trim();if(!t)return s;
+   let value=terms[t];
+   if(value===undefined){value=t;
+     const pieces=Object.keys(terms).filter(k=>k.length>=9).sort((a,b)=>b.length-a.length);
+     for(const k of pieces){if(value.includes(k))value=value.split(k).join(terms[k]);}
+   }
+   return s.replace(t,value);
+ }
+ function apply(root){const walker=document.createTreeWalker(root,NodeFilter.SHOW_TEXT);
+   const nodes=[];while(walker.nextNode())nodes.push(walker.currentNode);
+   for(const n of nodes){const p=n.parentElement;if(!p||p.closest(skip))continue;
+     if(p.closest('table td, .flash, .user-generated, .contact-name'))continue;
+     const next=convert(n.nodeValue);if(next!==n.nodeValue)n.nodeValue=next;
+   }
+   root.querySelectorAll('[placeholder],[title],[aria-label]').forEach(el=>{
+     if(el.closest(skip))return;
+     for(const attr of ['placeholder','title','aria-label'])if(el.hasAttribute(attr))el.setAttribute(attr,convert(el.getAttribute(attr)));
+   });
+ }
+ if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',()=>apply(document.body));else apply(document.body);
+})();
+</script></body></html>'''
+def setting_value(key, default=''):
+    r=query('SELECT value FROM settings WHERE key=?',(key,),True)
+    return r['value'] if r else default
+
+UI_EN={'Dashboard':'Dashboard','Kampanye':'Campaigns','Pengiriman':'Deliveries','Tarif Pesan':'Message Rates','Database Pusat':'Import Contact','Audit':'Audit','Telegram Inbox':'Telegram Inbox','Setting Inbox':'Inbox Settings','Member':'Members','Withdraw':'Withdraw','Sender Saya':'My Senders','Keluar':'Log Out','Masuk':'Log In','Daftar':'Register'}
+UI_ID={'Dashboard':'Dasbor','Kampanye':'Kampanye','Pengiriman':'Pengiriman','Tarif Pesan':'Tarif Pesan','Database Pusat':'Impor Kontak','Audit':'Audit','Telegram Inbox':'Kotak Masuk Telegram','Setting Inbox':'Pengaturan Kotak Masuk','Member':'Anggota','Withdraw':'Penarikan','Sender Saya':'WhatsApp Saya','Keluar':'Keluar','Masuk':'Masuk','Daftar':'Daftar'}
+@app.route('/set-language',methods=['POST'])
+@login_required
+def set_language():
+    verify_csrf()
+    value=request.form.get('language','id')
+    if value not in ('id','en'):abort(400)
+    session['ui_lang']=value
+    from urllib.parse import urlsplit
+    ref=request.headers.get('Referer','')
+    target=urlsplit(ref)
+    return redirect(target.path + (('?' + target.query) if target.query else '') if target.path.startswith('/') and not target.path.startswith('//') else url_for('dashboard'))
+
+TRANSLATION_TERMS={'Selamat Datang di': 'Welcome to', 'SMART SENDER MANAGEMENT': 'SMART SENDER MANAGEMENT', 'Smart Sender Management · Connect • Send • Earn': 'Smart Sender Management · Connect • Send • Earn', 'Butuh bantuan? Hubungi kami.': 'Need help? Contact us.', '🔔 Permintaan Withdraw Baru': '🔔 New Withdrawal Request', 'Lihat permintaan →': 'View requests →', 'Tutup': 'Close', '🔔 Pesan Telegram baru masuk': '🔔 New Telegram message', 'Permintaan Withdraw': 'Withdrawal Requests', 'menunggu': 'pending', 'Pekerja': 'Worker', 'Nominal': 'Amount', 'Waktu': 'Time', 'Belum ada permintaan withdraw yang menunggu.': 'No pending withdrawal requests.', 'Proses Withdraw →': 'Process Withdrawals →', 'Command Center': 'Command Center', 'Ringkasan operasional dan sender yang terhubung.': 'Operational overview and connected senders.', 'Daftar Sender': 'Sender List', 'Status koneksi aktual tersedia pada halaman Sender setelah pekerja memberi izin.': 'Actual connection status is available on the Sender page after worker consent.', 'Nomor': 'Number', 'Izin': 'Permission', 'Koneksi': 'Connection', 'Aktif': 'Active', 'Tidak aktif': 'Inactive', 'Belum diperiksa': 'Not checked', 'Tambah Sesi WhatsApp': 'Add WhatsApp Session', 'Nama Sesi': 'Session Name', 'Nomor (opsional untuk Scan QR)': 'Number (optional for QR scan)', '+ Tambah Sesi': '+ Add Session', 'Hubungkan / Scan QR': 'Connect / Scan QR', 'Hapus WhatsApp': 'Delete WhatsApp', 'Cabut Izin Semua Sesi': 'Revoke Permission for All Sessions', 'Setujui / Perbarui Izin': 'Grant / Update Permission', 'Paket Tersedia': 'Available Plans', 'Pilih Paket': 'Choose Plan', 'Harga': 'Price', 'Harga per pesan': 'Price per message', 'Kontak Aktif': 'Active Contacts', 'Kontak aktif': 'Active contacts', 'Simulasi Auto Blast': 'Auto Blast Simulation', 'Mulai Simulasi': 'Start Simulation', 'Status': 'Status', 'Nama': 'Name', 'Aksi': 'Actions', 'Simpan': 'Save', 'Hapus': 'Delete', 'Batal': 'Cancel', 'Tambah': 'Add', 'Kembali': 'Back', 'Kirim': 'Send', 'Cari': 'Search', 'Pilih': 'Select', 'Semua': 'All', 'Tanggal': 'Date', 'Total': 'Total', 'Detail': 'Details', 'Keterangan': 'Description', 'Catatan': 'Notes', 'Pesan': 'Message', 'Balas': 'Reply', 'Kirim Pesan': 'Send Message', 'Berhasil': 'Successful', 'Gagal': 'Failed', 'Menunggu': 'Pending', 'Selesai': 'Completed', 'Impor Kontak': 'Import Contacts', 'Import Contact': 'Import Contacts', 'Database Pusat': 'Central Database', 'Alokasi per Paket': 'Allocation by Plan', 'Jumlah kontak dari stok pusat': 'Contacts to allocate from central stock', 'Alokasikan Kontak': 'Allocate Contacts', 'kontak aktif': 'active contacts', 'Download Template Excel': 'Download Excel Template', 'Unggah File': 'Upload File', 'Import Kontak': 'Import Contacts', 'Impor': 'Import', 'Stok Kontak': 'Contact Stock', 'Stok pusat': 'Central stock', 'Kontak': 'Contacts', 'Kontak tersedia': 'Available contacts', 'Nama Kontak': 'Contact Name', 'Nomor WhatsApp': 'WhatsApp Number', 'Sumber': 'Source', 'Persetujuan': 'Consent', 'Terdaftar': 'Registered', 'Belum ada data.': 'No data available.', 'Belum ada data': 'No data available', 'Daftar Paket': 'Plan List', 'Tambah Paket': 'Add Plan', 'Nama Paket': 'Plan Name', 'Tarif': 'Rate', 'Tarif Pesan': 'Message Rates', 'Simpan Tarif': 'Save Rates', 'Kampanye': 'Campaigns', 'Buat Kampanye': 'Create Campaign', 'Judul': 'Title', 'Isi Pesan': 'Message Content', 'Daftar Kampanye': 'Campaign List', 'Pengiriman': 'Deliveries', 'Riwayat Pengiriman': 'Delivery History', 'Audit': 'Audit', 'Log Audit': 'Audit Log', 'Aktivitas': 'Activity', 'Kotak Masuk Telegram': 'Telegram Inbox', 'Pengaturan Kotak Masuk': 'Inbox Settings', 'Anggota': 'Members', 'Tambah Member': 'Add Member', 'Daftar Member': 'Member List', 'Username': 'Username', 'Password': 'Password', 'Ganti Password': 'Change Password', 'Password baru': 'New Password', 'Ulangi password': 'Confirm Password', 'Simpan Password': 'Save Password', 'Gunakan password baru minimal 10 karakter.': 'Use a new password of at least 10 characters.', 'Reset Password': 'Reset Password', 'Penarikan': 'Withdrawals', 'Ajukan Withdraw': 'Request Withdrawal', 'Saldo': 'Balance', 'Saldo Tersedia': 'Available Balance', 'Jumlah Penarikan': 'Withdrawal Amount', 'Riwayat Withdraw': 'Withdrawal History', 'Disetujui': 'Approved', 'Ditolak': 'Rejected', 'Setujui': 'Approve', 'Tolak': 'Reject', 'Masuk ke SKBLAST': 'Log in to SKBLAST', 'Kelola sender dan penghasilan dalam satu tempat.': 'Manage senders and earnings in one place.', 'Masuk': 'Log In', 'Daftar': 'Register', 'Keluar': 'Log Out', 'Lupa Password?': 'Forgot Password?', 'Dashboard': 'Dashboard', 'Dasbor': 'Dashboard', 'WhatsApp Saya': 'My WhatsApp Accounts', 'Sender Saya': 'My Senders', 'Pengaturan': 'Settings', 'Pembaruan': 'Updates', 'Buat': 'Create', 'Simpan Perubahan': 'Save Changes', 'Pilih file Excel (.xlsx), CSV, atau TSV.': 'Choose an Excel (.xlsx), CSV, or TSV file.'}
+
+def page(body,**ctx):
+    tg=setting_value('cs_telegram',os.environ.get('TELEGRAM_BOT_USERNAME','')).lstrip('@')
+    wa=re.sub(r'\D','',setting_value('cs_whatsapp',''))
+    return render_template_string(BASE,content=render_template_string(body,**ctx),cs_telegram=tg,cs_whatsapp=wa,ui_lang=session.get('ui_lang','id'),ui_text=UI_EN if session.get('ui_lang')=='en' else UI_ID,translation_terms=TRANSLATION_TERMS)
+
+def csrf_token():
+    if 'csrf_token' not in session:session['csrf_token']=secrets.token_urlsafe(32)
+    return session['csrf_token']
+app.jinja_env.globals['csrf_token']=csrf_token
+
+def verify_csrf():
+    if not hmac.compare_digest(str(session.get('csrf_token','')),str(request.form.get('csrf_token',''))) or not session.get('csrf_token'):abort(400)
+
+
+@app.route('/health')
+def health():return {'ok':True}
+@app.route('/')
+def home():return redirect(url_for('dashboard') if session.get('uid') else url_for('login'))
+@app.route('/register',methods=['GET','POST'])
+def register():
+    if request.method=='POST':
+        username=request.form.get('username','').strip().lower()
+        tg=request.form.get('telegram_username','').strip().lstrip('@').lower()
+        phone=request.form.get('phone','').strip()
+        referral=request.form.get('referral_code','').strip().upper()
+        pwd=request.form.get('password','')
+        confirm=request.form.get('confirm_password','')
+        if not re.fullmatch(r'[a-z0-9_]{3,32}',username):flash('Username SKBLAST tidak valid.')
+        elif not re.fullmatch(r'[a-zA-Z0-9_]{5,32}',tg):flash('Username Telegram wajib diisi (5-32 karakter).')
+        elif phone and not re.fullmatch(r'\+?\d{8,16}',phone):flash('Nomor WhatsApp tidak valid. Boleh dikosongkan.')
+        elif len(pwd)<10 or pwd!=confirm:flash('Password minimal 10 karakter dan konfirmasi harus sama.')
+        elif query('SELECT id FROM users WHERE username=?',(username,),True):flash('Username sudah digunakan.')
+        elif referral and not query('SELECT id FROM users WHERE own_referral_code=?',(referral,),True):flash('Kode referral tidak valid.')
+        else:
+            partner=query('SELECT id FROM users WHERE own_referral_code=?',(referral,),True) if referral else None
+            query('INSERT INTO users (username,password_hash,role,created_at,referral_code,referred_by_user_id,telegram_username) VALUES (?,?,?,?,?,?,?)',(username,generate_password_hash(pwd),'worker',now(),referral or None,partner['id'] if partner else None,tg))
+            u=query('SELECT id FROM users WHERE username=?',(username,),True)
+            query('INSERT INTO senders (user_id,display_name,phone) VALUES (?,?,?)',(u['id'],username,phone or None))
+            flash('Pendaftaran berhasil. Silakan login.');return redirect(url_for('login'))
+    return page('''<div class="card"><div class="login-emblem"><img src="/static/waflux-icon.svg" width="100" height="100"><div class="login-wordmark">SKBLAST</div></div><h2>Daftar Pekerja SKBLAST</h2><form method="post"><label>Username SKBLAST *<input name="username" required maxlength="32"></label><label>Username Telegram *<input name="telegram_username" placeholder="@username" required maxlength="33"></label><label>Nomor WhatsApp (opsional)<input name="phone" placeholder="+62812..."></label><label>Password *<input name="password" type="password" minlength="10" required></label><label>Konfirmasi Password *<input name="confirm_password" type="password" minlength="10" required></label><label>Kode Referral (opsional)<input name="referral_code" value="{{ref_code}}" placeholder="Masukkan kode referral jika ada" maxlength="32"></label><button>Daftar SKBLAST</button></form></div>''',ref_code=request.args.get('ref','').strip().upper())
+@app.route('/login',methods=['GET','POST'])
+def login():
+    if request.method=='POST':
+        u=query('SELECT * FROM users WHERE username=?',(request.form.get('username','').strip().lower(),),True)
+        if u and check_password_hash(u['password_hash'],request.form.get('password','')):
+            session.clear();session.update(uid=u['id'],role=u['role'],username=u['username']);audit('login');return redirect(url_for('change_password') if u.get('must_change_password') else url_for('dashboard'))
+        flash('Login gagal.')
+    return page('''<div class="card"><div class="login-emblem"><img src="/static/waflux-icon.svg" alt="SKBLAST" width="100" height="100"><div class="login-wordmark">SKBLAST</div><small>SMART SENDER MANAGEMENT</small></div><div class="login-eyebrow">WELCOME TO SKBLAST</div><h2>Masuk ke SKBLAST</h2><p class="muted login-subtitle">Kelola sender dan penghasilan dalam satu tempat.</p><form method="post"><label>Username<input name="username" required></label><label>Password<input name="password" type="password" required></label><button>Masuk</button></form><p><a href="{{url_for('forgot_password')}}">🔐 Lupa Password?</a></p></div>''')
+@app.route('/logout')
+def logout():session.clear();return redirect(url_for('login'))
+@app.route('/dashboard')
+@login_required
+def dashboard():
+    if session['role']!='admin':
+        uid=int(session['uid'])
+        earned,reserved=wallet_totals(uid)
+        balance=max(0,earned-reserved)
+        sender_count=len(worker_sessions(uid))
+        active_sender=query('SELECT consent FROM senders WHERE user_id=?',(uid,),True)
+        delivered=query("SELECT COUNT(*) AS n FROM deliveries WHERE sender_id=? AND status='server_ack'",(uid,),True)['n']
+        return page('''<h2>Dashboard Member</h2><p class="section-lead">Ringkasan saldo, sender WhatsApp, dan aktivitas pengiriman akun lu.</p><div class="grid"><div class="card"><span class="muted">Total Saldo</span><h1>Rp {{'{:,}'.format(balance).replace(',', '.')}}</h1><p class="muted">Penghasilan terkonfirmasi dikurangi saldo withdraw yang ditahan.</p></div><div class="card"><span class="muted">Jumlah Sender</span><h1>{{sender_count}}</h1><p class="muted">{{'Izin sender aktif' if consent else 'Izin sender belum aktif'}}</p></div><div class="card"><span class="muted">Pesan terkonfirmasi</span><h1>{{delivered}}</h1><p class="muted">Berdasarkan ACK server.</p></div></div><div class="grid"><div class="card"><h3>📱 Sender Saya</h3><p>Hubungkan WhatsApp dengan scan QR dan kelola sesi.</p><a class="wd-action" href="{{url_for('sender')}}">Buka Sender →</a></div><div class="card"><h3>💰 Tarif Pesan</h3><p>Pilih sender, jumlah kontak, jeda, dan lihat estimasi biaya.</p><a class="wd-action" href="{{url_for('member_tariff')}}">Buka Tarif Pesan →</a></div><div class="card"><h3>💳 Withdraw</h3><p>Lihat saldo tersedia dan riwayat penarikan.</p><a class="wd-action" href="{{url_for('withdraw_worker')}}">Buka Withdraw →</a></div></div>''',balance=balance,sender_count=sender_count,consent=bool(active_sender and active_sender['consent']),delivered=delivered)
+    workers=query('SELECT u.username,s.* FROM users u LEFT JOIN senders s ON s.user_id=u.id WHERE u.role=? ORDER BY u.id',('worker',))
+    pending=query("SELECT w.id,w.amount,w.requested_at,u.username FROM withdrawals w JOIN users u ON u.id=w.user_id WHERE w.status='pending' ORDER BY w.id DESC LIMIT 8")
+    counts={'workers':len(workers),'consented':sum(bool(x['consent']) for x in workers),'contacts':query('SELECT COUNT(*) AS n FROM contacts',one=True)['n'],'campaigns':query('SELECT COUNT(*) AS n FROM campaigns',one=True)['n']}
+    return page('''<div class="card wd-priority"><h2>🔔 Permintaan Withdraw <span class="wd-nav-count">{{pending|length}} menunggu</span></h2>{% if pending %}<table><tr><th>Pekerja</th><th>Nominal</th><th>Waktu</th></tr>{% for w in pending %}<tr><td>{{w.username}}</td><td>Rp {{'{:,}'.format(w.amount).replace(',','.')}}</td><td>{{w.requested_at}}</td></tr>{% endfor %}</table>{% else %}<p>Belum ada permintaan withdraw yang menunggu.</p>{% endif %}<a class="wd-action" href="{{url_for('withdraw_admin')}}">Proses Withdraw →</a></div><h2>SKBLAST <span class="gold-text">Command Center</span></h2><p class="section-lead">Ringkasan operasional dan sender yang terhubung.</p><div class="grid">{% for key,val in counts.items() %}<div class="card"><span class="muted">{{key}}</span><h1>{{val}}</h1></div>{% endfor %}</div><div class="card"><h3>Daftar Sender</h3><p class="muted">Status koneksi aktual tersedia pada halaman Sender setelah pekerja memberi izin.</p><table><tr><th>Pekerja</th><th>Referral</th><th>Nomor</th><th>Izin</th><th>Koneksi</th></tr>{% for w in workers %}<tr><td>{{w.username}}</td><td>{{w.referral_code or '-'}}</td><td>{{w.phone or '-'}}</td><td>{{'Aktif' if w.consent else 'Tidak aktif'}}</td><td>{{w.connection_status}}</td></tr>{% endfor %}</table></div>''',workers=workers,counts=counts,pending=pending)
+# Multi-session IDs use independent persistent database records. Legacy sender keeps its
+# original gateway client ID (= user ID), preserving an already-linked account.
+def worker_sessions(uid):
+    rows=query('SELECT id,label,phone FROM wa_sessions WHERE user_id=? ORDER BY id',(uid,))
+    original=query('SELECT phone,display_name,deleted_at,consent FROM senders WHERE user_id=?',(uid,),True)
+    # The sender row remains for account ownership and billing, but an explicitly
+    # deleted WhatsApp link must no longer be listed as an active session.
+    if original and not original.get('deleted_at') and (original.get('phone') or original.get('consent')):
+        return [{'id':uid,'label':'WhatsApp Utama','phone':original['phone'] or '', 'legacy':True}] + [dict(x,legacy=False) for x in rows]
+    return [dict(x,legacy=False) for x in rows]
+
+def owned_wa_session(uid,sid):
+    if sid==uid and query('SELECT id FROM senders WHERE user_id=?',(uid,),True):return True
+    return bool(query('SELECT id FROM wa_sessions WHERE id=? AND user_id=?',(sid,uid),True))
+
+@app.route('/sender',methods=['GET','POST'])
+@login_required
+def sender():
+    if session['role']!='worker':abort(403)
+    uid=int(session['uid'])
+    # Display preference only: never used for message routing, billing or permission.
+    tariffs=query('SELECT id,name,fee FROM tariffs WHERE active=1 ORDER BY fee,id')
+    selected_id=request.args.get('tariff_id',type=int)
+    selected_tariff=next((t for t in tariffs if t['id']==selected_id),None)
+    manage_only=request.args.get('manage')=='1'
+    view_args={'tariff_id':selected_tariff['id']} if selected_tariff else ({'manage':1} if manage_only else {})
+    sender_url=url_for('sender',**view_args)
+    if request.method=='POST':
+        app.logger.info('sender_post_received user_id=%s content_type=%s',uid,request.content_type)
+        verify_csrf()
+        action=request.form.get('action','')
+        phone=request.form.get('phone','').strip()
+        if action=='consent':
+            if not re.fullmatch(r'\+?[0-9]{8,16}',phone):
+                flash('Nomor internasional tidak valid.')
+            else:
+                query('UPDATE senders SET phone=?,consent=1,consent_at=?,revoked_at=NULL,deleted_at=NULL WHERE user_id=?',(phone,now(),uid))
+                audit('sender_consent','permission enabled')
+                flash('Izin sender diaktifkan.')
+        elif action=='revoke':
+            # Revoke permission in the database first, then attempt to disconnect
+            # every WhatsApp session. A gateway outage must not produce HTTP 500.
+            query('UPDATE senders SET consent=0,revoked_at=?,connection_status=? WHERE user_id=?',(now(),'not_connected',uid))
+            failures=[]
+            for item in worker_sessions(uid):
+                try:
+                    result=gateway('POST',f'/disconnect/{item["id"]}',{},allow_error=True)
+                    if not isinstance(result,dict) or result.get('error') or result.get('status') not in ('disconnected','ok'):
+                        failures.append(str(item['id']))
+                except Exception as exc:
+                    app.logger.exception('Failed to revoke WhatsApp session %s',item.get('id'))
+                    failures.append(str(item['id']))
+            try:audit('sender_revoke',f'failed_sessions={len(failures)}')
+            except Exception:app.logger.exception('Could not write sender revoke audit log')
+            if failures:
+                flash('Izin sudah dicabut. Sebagian sesi belum berhasil diputus; periksa Gateway lalu coba hapus sesi tersebut lagi.')
+            else:
+                flash('Izin dicabut dan seluruh sesi WhatsApp berhasil diputus.')
+        elif action=='add':
+            owner=query('SELECT consent FROM senders WHERE user_id=?',(uid,),True)
+            label=request.form.get('label','').strip()[:60]
+            if not owner or not owner['consent']:
+                flash('Aktifkan izin sender terlebih dahulu.')
+            elif not label:
+                flash('Nama sesi wajib diisi.')
+            elif phone and not re.fullmatch(r'\+?[0-9]{8,16}',phone):
+                flash('Nomor internasional tidak valid.')
+            else:
+                # Globally unique across legacy user IDs and all session IDs.
+                for _ in range(12):
+                    sid=secrets.randbelow(8_000_000_000)+1_000_000_000
+                    if not query('SELECT id FROM wa_sessions WHERE id=?',(sid,),True) and not query('SELECT id FROM users WHERE id=?',(sid,),True):break
+                else:abort(503)
+                query('INSERT INTO wa_sessions (id,user_id,label,phone,created_at) VALUES (?,?,?,?,?)',(sid,uid,label,phone or None,now()))
+                audit('wa_session_add',str(sid))
+                flash('Sesi baru ditambahkan. Klik Hubungkan untuk menampilkan QR.')
+        elif action=='delete':
+            try:sid=int(request.form.get('session_id','0'))
+            except ValueError:abort(400)
+            if not owned_wa_session(uid,sid):abort(404)
+            app.logger.info('sender_delete_requested user_id=%s session_id=%s',uid,sid)
+            try:
+                result=gateway('POST',f'/disconnect/{sid}',{},allow_error=True)
+            except Exception:
+                app.logger.exception('Gateway disconnect failed for session %s',sid)
+                result={'error':'gateway_unavailable'}
+            if not isinstance(result,dict) or result.get('error') or result.get('status') not in ('disconnected','ok'):
+                flash('Gateway belum berhasil menghapus sesi. Sesi tetap tercatat agar bisa dicoba lagi.')
+                return redirect(sender_url)
+            if sid==uid:
+                # Keep the sender account row, but clear the primary WhatsApp link.
+                query('UPDATE senders SET phone=NULL,consent=0,revoked_at=?,connection_status=?,deleted_at=? WHERE user_id=?',(now(),'not_connected',now(),uid))
+            else:
+                query('DELETE FROM wa_sessions WHERE id=? AND user_id=?',(sid,uid))
+            try:audit('wa_session_delete',str(sid))
+            except Exception:app.logger.exception('Could not write sender delete audit log')
+            flash('Sesi WhatsApp berhasil dihapus. Akun SKBLAST tetap aman.')
+        return redirect(sender_url)
+    owner=query('SELECT * FROM senders WHERE user_id=?',(uid,),True)
+    return page('''<h2>Perangkat WhatsApp</h2>
+<section class="card device-tariff-card">
+  <h3>Pilih tarif</h3>
+  <form method="get" action="{{url_for('sender')}}" class="device-tariff-form">
+    <label>Tarif aktif
+      <select name="tariff_id" required>
+        <option value="">Pilih tarif terlebih dahulu</option>
+        {% for t in tariffs %}<option value="{{t.id}}" {% if selected_tariff and selected_tariff.id==t.id %}selected{% endif %}>{{t.name}} · Rp {{'{:,}'.format(t.fee).replace(',','.')}} / pesan</option>{% endfor %}
+      </select>
+    </label>
+    <button type="submit" {% if not tariffs %}disabled{% endif %}>Tampilkan perangkat</button>
+  </form>
+  {% if not tariffs %}<p class="muted">Belum ada tarif aktif dari Superadmin.</p>{% endif %}
+  {% if selected_tariff %}
+    <p class="device-rate-selected">Tarif dipilih: <strong>{{selected_tariff.name}} · Rp {{'{:,}'.format(selected_tariff.fee).replace(',','.')}}</strong> / pesan</p>
+    <a href="{{url_for('sender')}}">Ganti / kosongkan pilihan</a>
+  {% endif %}
+  {% if not selected_tariff and not manage_only %}<p class="muted">Pilih tarif untuk melihat tampilan slot WhatsApp.</p><a href="{{url_for('sender',manage=1)}}">Kelola / hapus perangkat yang sudah terdaftar</a>{% endif %}
+</section>
+{% if selected_tariff or manage_only %}
+{% if manage_only and not selected_tariff %}<p><a href="{{url_for('sender')}}">Kembali ke pilihan tarif</a></p>{% endif %}
+<div class="card"><p>Kelola perangkat WhatsApp yang terdaftar pada akun Anda.</p>
+<p>Izin admin: <strong>{{'AKTIF' if owner.consent else 'NONAKTIF'}}</strong></p>
+<form method="post"><input type="hidden" name="csrf_token" value="{{csrf_token()}}">
+<label>Nomor WhatsApp Utama<input name="phone" value="{{owner.phone or ''}}" required placeholder="+628123456789"></label>
+<button name="action" value="consent">Setujui / Perbarui Izin</button></form>
+{% if owner.consent %}
+<div class="card" style="margin-top:16px"><h3>Tambah Sesi WhatsApp</h3>
+<form method="post"><input type="hidden" name="csrf_token" value="{{csrf_token()}}">
+<label>Nama Sesi<input name="label" maxlength="60" placeholder="Contoh: WA Marketing 2" required></label>
+<label>Nomor (opsional untuk Scan QR)<input name="phone" placeholder="+628xxxxxxxxxx"></label>
+<button name="action" value="add">+ Tambah Sesi</button></form></div>
+{% endif %}
+<h3 style="margin-top:20px">Daftar perangkat</h3>
+<p class="muted">{{items|length}} perangkat terdaftar{% if selected_tariff %} · 9 slot tampilan{% endif %}</p>
+{% if selected_tariff and items|length > 9 %}<p class="muted">Semua perangkat yang sudah terdaftar tetap ditampilkan.</p>{% endif %}
+<div class="device-slot-grid">
+{% for item in items %}
+<div class="card device-slot" id="wa-{{item.id}}">
+<small class="device-slot-label">Slot {{loop.index}}</small>
+<h3>{{item.label}}</h3><p>Nomor: {{item.phone or 'Belum diisi'}}</p>
+<p>Status: <strong id="wa-status-{{item.id}}">{{'Belum diperiksa' if owner.consent else 'Izin nonaktif'}}</strong></p>
+{% if owner.consent %}
+<div id="wa-qr-{{item.id}}"></div>
+<button type="button" class="wa-connect-btn" data-session-id="{{item.id}}">Hubungkan / Scan QR</button>
+<div id="wa-tools-{{item.id}}" hidden style="margin-top:16px">
+  <h4>Pengaturan untuk {{item.label}}</h4>
+  <p class="muted">WhatsApp sudah terhubung. Setiap sesi memiliki pengaturan tersendiri.</p>
+  <a class="wd-action" href="{{url_for('blast_simulator',session_id=item.id)}}">Buka Simulasi Auto Blast Sesi Ini</a>
+  <p class="muted">Simulasi tidak mengirim pesan sungguhan atau mengubah saldo.</p>
+</div>
+{% endif %}
+<form method="post" action="{{sender_url}}" class="wa-delete-form" data-delete-label="{{item.label}}" style="margin-top:10px">
+<input type="hidden" name="csrf_token" value="{{csrf_token()}}"><input type="hidden" name="session_id" value="{{item.id}}">
+<input type="hidden" name="action" value="delete">
+<button class="danger-button" type="submit">🗑 Hapus WhatsApp</button></form>
+</div>
+{% endfor %}
+{% if selected_tariff %}
+  {% for slot in range(items|length + 1,10) %}
+    <div class="card device-slot device-slot-empty">
+      <small class="device-slot-label">Slot {{slot}}</small>
+      <h3>Slot kosong</h3>
+      <p class="muted">Belum ada perangkat terdaftar</p>
+    </div>
+  {% endfor %}
+{% elif not items %}
+  <p class="muted">Belum ada perangkat terdaftar.</p>
+{% endif %}
+</div>
+<script>
+// One active QR poller at a time, with no overlapping requests.
+let activeWA=null;
+let waTimer=null;
+let waBusy=false;
+let waDelay=10000;
+async function connectWA(id){
+  const statusNow=document.getElementById('wa-status-'+id);
+  const qrNow=document.getElementById('wa-qr-'+id);
+  if(statusNow)statusNow.textContent='Menghubungkan ke Gateway...';
+  if(qrNow)qrNow.textContent='Meminta QR WhatsApp...';
+  if(activeWA!==id){
+    clearTimeout(waTimer);waTimer=null;activeWA=id;waDelay=10000;
+  }
+  if(waBusy)return;
+  await pollWA(id,true);
+}
+async function pollWA(id,start=false){
+  if(activeWA!==id||waBusy)return;
+  waBusy=true;
+  const status=document.getElementById('wa-status-'+id);
+  const box=document.getElementById('wa-qr-'+id);
+  try{
+    const url='/sender/live/'+id+(start?'?start=1':'');
+    const r=await fetch(url,{cache:'no-store',credentials:'same-origin',headers:{'Accept':'application/json'}});
+    const raw=await r.text();
+    let d={};
+    try{d=raw?JSON.parse(raw):{}}catch(parseError){throw new Error('Respons server bukan JSON (HTTP '+r.status+')')}
+    if(!r.ok && !d.status)d.status='http_error_'+r.status;
+    if(status)status.textContent=d.status||'unknown';
+    const tools=document.getElementById('wa-tools-'+id);
+    if(tools)tools.hidden=d.status!=='ready';
+    box.replaceChildren();
+    if(d.qr){const img=document.createElement('img');img.src=d.qr;img.alt='QR WhatsApp';img.style.maxWidth='280px';box.appendChild(img)}
+    if(d.error){const p=document.createElement('p');p.textContent='Info: '+d.error;box.appendChild(p)}
+    if(r.status===429||d.status==='rate_limited'){
+      waDelay=Math.min(120000,Math.max(30000,waDelay*2));
+      if(status)status.textContent='Terlalu banyak permintaan, mencoba lagi nanti';
+    }else if(d.status==='ready'||d.status==='error'||d.status==='auth_failed'){
+      activeWA=null;return;
+    }else{waDelay=10000;}
+  }catch(e){
+    const tools=document.getElementById('wa-tools-'+id);if(tools)tools.hidden=true;
+    if(status)status.textContent='Gateway sementara tidak tersedia';
+    if(box)box.textContent='Koneksi gagal: '+(e&&e.message?e.message:'periksa URL Gateway dan secret');
+    waDelay=Math.min(120000,Math.max(30000,waDelay*2));
+  }finally{
+    waBusy=false;
+    if(activeWA===id){clearTimeout(waTimer);waTimer=setTimeout(()=>pollWA(id,false),waDelay)}
+  }
+}
+window.connectWA=connectWA;
+document.querySelectorAll('.wa-connect-btn').forEach(button=>{
+  button.addEventListener('click',()=>{
+    const id=Number(button.dataset.sessionId);
+    if(Number.isSafeInteger(id)&&id>0)connectWA(id);
+  });
+});
+document.addEventListener('visibilitychange',()=>{
+  if(document.hidden){clearTimeout(waTimer);waTimer=null}
+  else if(activeWA!==null&&!waBusy){clearTimeout(waTimer);waTimer=setTimeout(()=>pollWA(activeWA,false),10000)}
+});
+document.querySelectorAll('.wa-delete-form').forEach(form=>{
+  form.addEventListener('submit',event=>{
+    const label=form.dataset.deleteLabel||'WhatsApp';
+    if(!window.confirm('Hapus sesi '+label+'? Koneksi dan backup sesi akan dihapus. Akun SKBLAST tetap ada.')){event.preventDefault();return;}
+    const button=form.querySelector('button[type=submit]');
+    if(button){button.disabled=true;button.textContent='Menghapus sesi...';}
+    console.info('[SKBLAST] delete session submitted');
+  });
+});
+</script>
+<form method="post" style="margin-top:12px"><input type="hidden" name="csrf_token" value="{{csrf_token()}}"><button name="action" value="revoke">Cabut Izin Semua Sesi</button></form>
+</div>
+{% endif %}''',owner=owner,items=worker_sessions(uid),tariffs=tariffs,selected_tariff=selected_tariff,manage_only=manage_only,sender_url=sender_url)
+
+@app.route('/contacts')
+@admin_only
+def contacts():
+    return redirect(url_for('tariff'))
+
+@app.route('/campaigns',methods=['GET','POST'])
+@admin_only
+def campaigns():
+    if request.method=='POST':
+        action=request.form.get('action','save')
+        title=request.form.get('title','').strip()[:120];msg=request.form.get('message','').strip()[:2000]
+        if action=='save' and title and msg:
+            query('INSERT INTO campaigns (title,message,created_by,created_at,status) VALUES (?,?,?,?,?)',(title,msg,session['uid'],now(),'draft'))
+            audit('campaign_draft',title);flash('Pesan campaign disimpan sebagai draft.')
+        elif action=='publish':
+            try:cid=int(request.form.get('campaign_id','0'))
+            except ValueError:cid=0
+            item=query('SELECT id,title FROM campaigns WHERE id=?',(cid,),True)
+            if item:
+                query("UPDATE campaigns SET status='paused' WHERE status='active'")
+                query("UPDATE campaigns SET status='active' WHERE id=?",(cid,))
+                audit('campaign_publish',item['title']);flash('Pesan campaign aktif untuk seluruh member.')
+        elif action=='pause':
+            query("UPDATE campaigns SET status='paused' WHERE status='active'")
+            audit('campaign_pause');flash('Campaign dijeda untuk member.')
+    items=query('SELECT * FROM campaigns ORDER BY id DESC LIMIT 100')
+    active=query("SELECT * FROM campaigns WHERE status='active' ORDER BY id DESC LIMIT 1",one=True)
+    return page('''<h2>Campaign Center</h2><div class="card"><p class="muted">Superadmin menentukan satu pesan aktif. Member hanya melihat dan menggunakan pesan aktif ini; mereka tidak dapat mengubah kata-katanya.</p><form method="post"><input type="hidden" name="csrf_token" value="{{csrf_token()}}"><label>Nama Kampanye<input name="title" required maxlength="120"></label><label>Isi Pesan<textarea name="message" rows="5" maxlength="2000" required></textarea></label><button name="action" value="save">Simpan Draft</button></form></div><div class="card"><h3>Pesan aktif untuk member</h3>{% if active %}<strong>{{active.title}}</strong><p style="white-space:pre-wrap">{{active.message}}</p><form method="post"><input type="hidden" name="csrf_token" value="{{csrf_token()}}"><button name="action" value="pause">Jeda / Nonaktifkan Pesan</button></form>{% else %}<p>Belum ada pesan campaign aktif.</p>{% endif %}</div><div class="card"><h3>Daftar Campaign</h3><table><tr><th>Judul</th><th>Status</th><th>Waktu</th><th>Aksi</th></tr>{% for c in items %}<tr><td>{{c.title}}</td><td>{{c.status}}</td><td>{{c.created_at}}</td><td>{% if c.status!='active' %}<form method="post"><input type="hidden" name="csrf_token" value="{{csrf_token()}}"><input type="hidden" name="campaign_id" value="{{c.id}}"><button name="action" value="publish">Aktifkan</button></form>{% else %}<span>Aktif</span>{% endif %}</td></tr>{% endfor %}</table></div>''',items=items,active=active)
+@app.route('/audit')
+@admin_only
+def audit_view():
+    items=query('SELECT * FROM audit_logs ORDER BY id DESC LIMIT 100')
+    return page('''<h2>Audit Log</h2><div class="card"><table><tr><th>Waktu UTC</th><th>Actor</th><th>Aksi</th><th>Detail</th></tr>{% for x in items %}<tr><td>{{x.created_at}}</td><td>{{x.actor}}</td><td>{{x.action}}</td><td>{{x.details}}</td></tr>{% endfor %}</table></div>''',items=items)
+
+
+GATEWAY=os.environ.get('WA_GATEWAY_URL','http://127.0.0.1:3001').rstrip('/')
+GATEWAY_SECRET=os.environ.get('WA_GATEWAY_SECRET','')
+def gateway(method,path,payload=None,allow_error=False):
+    if not GATEWAY_SECRET:
+        if allow_error:return {'status':'gateway_unconfigured'}
+        raise RuntimeError('WA_GATEWAY_SECRET belum diatur')
+    data=json.dumps(payload).encode() if payload is not None else None
+    req=urllib.request.Request(GATEWAY+path,data=data,method=method,headers={'X-Gateway-Key':GATEWAY_SECRET,'Content-Type':'application/json'})
+    try:
+        with urllib.request.urlopen(req,timeout=15) as resp:return json.loads(resp.read())
+    except urllib.error.HTTPError as exc:
+        if allow_error:
+            if exc.code==429:return {'status':'rate_limited','error':'Gateway membatasi permintaan; coba lagi nanti.'}
+            return {'status':'unavailable','error':f'Gateway HTTP {exc.code}'}
+        raise
+    except Exception as exc:
+        if allow_error:return {'status':'unavailable','error':type(exc).__name__}
+        raise
+
+@app.route('/sender/live')
+@login_required
+def sender_live():
+    return sender_session_live(session['uid'])
+
+@app.route('/sender/live/<int:sid>')
+@login_required
+def sender_session_live(sid):
+    if session['role']!='worker':abort(403)
+    uid=int(session['uid'])
+    if not owned_wa_session(uid,sid):abort(404)
+    owner=query('SELECT consent FROM senders WHERE user_id=?',(uid,),True)
+    if not owner or not owner['consent']:return jsonify({'status':'no_consent'}),403
+    return jsonify(gateway('GET',f'/session/{sid}' + ('?start=1' if request.args.get('start')=='1' else ''),allow_error=True))
+
+# Acknowledgement receipts may arrive before the send HTTP response.
+# Store them durably, then reconcile against a recorded delivery.
+def reconcile_ack(provider_id):
+    if not provider_id or len(provider_id)>255:
+        return False
+    with connect() as c:
+        # Atomic claim: UNIQUE provider_id prevents double credit even on retries.
+        row=c.execute(sql("SELECT d.sender_id,d.fee FROM deliveries d JOIN message_acks a ON a.provider_id=d.provider_id WHERE d.provider_id=? AND a.ack>=1 AND d.status IN ('submitted','server_ack') LIMIT 1"),(provider_id,)).fetchone()
+        if not row:
+            return False
+        sender_id=int(row['sender_id']); amount=int(row['fee'])
+        cur=c.execute(sql('INSERT INTO credited_messages (provider_id,sender_id,amount,credited_at) VALUES (?,?,?,?) ON CONFLICT (provider_id) DO NOTHING'),(provider_id,sender_id,amount,now()))
+        if cur.rowcount==1:
+            c.execute(sql('INSERT INTO worker_earnings (user_id,amount,note,created_at) VALUES (?,?,?,?)'),(sender_id,amount,'ACK_SERVER pesan '+provider_id[:100],now()))
+        c.execute(sql("UPDATE deliveries SET status='server_ack' WHERE provider_id=? AND status='submitted'"),(provider_id,))
+        c.commit()
+        return cur.rowcount==1
+
+@app.route('/gateway/ack',methods=['POST'])
+def gateway_ack():
+    key=os.environ.get('WA_GATEWAY_SECRET','')
+    provided=request.headers.get('X-Gateway-Key','')
+    if not key or not secrets.compare_digest(key,provided):
+        abort(401)
+    data=request.get_json(silent=True) or {}
+    pid=data.get('message_id'); ack=data.get('ack')
+    if not isinstance(pid,str) or not (1<=len(pid)<=255) or type(ack) is not int or ack<1 or ack>4:
+        return {'error':'invalid_ack'},400
+    with connect() as c:
+        c.execute(sql('INSERT INTO message_acks (provider_id,ack,received_at) VALUES (?,?,?) ON CONFLICT (provider_id) DO UPDATE SET ack=CASE WHEN excluded.ack>message_acks.ack THEN excluded.ack ELSE message_acks.ack END'),(pid,ack,now()))
+        c.commit()
+    credited=reconcile_ack(pid)
+    return {'ok':True,'credited_now':credited}
+
+@app.route('/tariff/template.tsv')
+@app.route('/tariff/template.xlsx')
+@admin_only
+def download_contact_template():
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill, Alignment
+    from openpyxl.worksheet.datavalidation import DataValidation
+    wb=Workbook()
+    ws=wb.active
+    ws.title='Import Contacts'
+    ws.append(['name','phone','opted_in','source'])
+    ws.append(['Andi','628123456789','yes','Formulir pendaftaran'])
+    ws.append(['Budi','628987654321','yes','Persetujuan pelanggan'])
+    ws.freeze_panes='A2'
+    ws.auto_filter.ref='A1:D3'
+    for cell in ws[1]:
+        cell.font=Font(bold=True,color='FFFFFF')
+        cell.fill=PatternFill('solid',fgColor='146C54')
+        cell.alignment=Alignment(horizontal='center')
+    for column,width in {'A':25,'B':24,'C':18,'D':42}.items():ws.column_dimensions[column].width=width
+    for row in range(2,10002):
+        ws.cell(row,2).number_format='@'
+    dv=DataValidation(type='list',formula1='"yes,no"',allow_blank=True)
+    ws.add_data_validation(dv)
+    dv.add('C2:C10001')
+    out=io.BytesIO()
+    wb.save(out)
+    out.seek(0)
+    return Response(out.getvalue(),content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',headers={'Content-Disposition':'attachment; filename="SKBLAST_TEMPLATE_KONTAK.xlsx"','Cache-Control':'no-store'})
+
+@app.route('/database-pusat',methods=['GET','POST'])
+@admin_only
+def database_pusat():
+    if request.method=='POST':
+        action=request.form.get('action','')
+        try:
+            if action=='import':
+                f=request.files.get('file')
+                if not f or not f.filename or not f.filename.lower().endswith(('.csv','.tsv','.txt','.xlsx')):
+                    raise ValueError('Pilih file Excel (.xlsx), CSV, atau TSV.')
+                raw=f.read(2*1024*1024+1)
+                if len(raw)>2*1024*1024:raise ValueError('File maksimal 2 MB.')
+                if f.filename.lower().endswith('.xlsx'):
+                    from openpyxl import load_workbook
+                    from openpyxl.utils.exceptions import InvalidFileException
+                    try:
+                        wb=load_workbook(io.BytesIO(raw),read_only=True,data_only=True)
+                        ws=wb.active
+                        rows=ws.iter_rows(values_only=True)
+                        header=next(rows,None)
+                        if not header:raise ValueError('Header file tidak ditemukan.')
+                        fields=[str(x or '').strip().lower() for x in header]
+                        if not {'name','phone','opted_in','source'}.issubset(fields):
+                            raise ValueError('Kolom wajib: name, phone, opted_in, source.')
+                        # Materialize at most 10,001 rows before closing workbook.
+                        reader=[]
+                        for i,values in enumerate(rows):
+                            if i>=10000:raise ValueError('Maksimal 10.000 baris per impor.')
+                            if not any(v is not None and str(v).strip() for v in values):continue
+                            reader.append({key:str(values[j]).strip() if j<len(values) and values[j] is not None else '' for j,key in enumerate(fields)})
+                    except (InvalidFileException,KeyError,IndexError) as exc:
+                        raise ValueError('File Excel tidak valid.') from exc
+                    finally:
+                        if 'wb' in locals():wb.close()
+                else:
+                    content=raw.decode('utf-8-sig')
+                    first=next((line for line in content.splitlines() if line.strip()),'')
+                    delimiter='\t' if '\t' in first else (';' if first.count(';')>first.count(',') else ',')
+                    reader=csv.DictReader(io.StringIO(content,newline=''),delimiter=delimiter)
+                    if not reader.fieldnames:raise ValueError('Header file tidak ditemukan.')
+                    reader.fieldnames=[(x or '').strip().lower() for x in reader.fieldnames]
+                    if not {'name','phone','opted_in','source'}.issubset(set(reader.fieldnames)):
+                        raise ValueError('Kolom wajib: name, phone, opted_in, source.')
+                added=duplicate=invalid=0
+                # One transaction so partial imports cannot leak on malformed input.
+                with connect() as c:
+                    for i,row in enumerate(reader):
+                        if i>=10000:raise ValueError('Maksimal 10.000 baris per impor.')
+                        phone=(row.get('phone') or '').strip()
+                        name=(row.get('name') or '').strip()[:100]
+                        source=(row.get('source') or '').strip()[:250]
+                        if not re.fullmatch(r'\+?[0-9]{8,16}',phone) or not source or (row.get('opted_in') or '').strip().lower() not in ('yes','true','1'):
+                            invalid+=1;continue
+                        exists=c.execute(sql('SELECT id FROM contacts WHERE phone=?'),(phone,)).fetchone()
+                        if exists:duplicate+=1;continue
+                        c.execute(sql('INSERT INTO contacts (name,phone,opted_in,source,tariff_id) VALUES (?,?,1,?,NULL)'),(name or phone,phone,source))
+                        added+=1
+                    c.commit()
+                audit('central_import',f'{added}:{duplicate}:{invalid}')
+                flash(f'Upload selesai: {added} baru, {duplicate} duplikat, {invalid} tidak valid.')
+            elif action=='allocate':
+                tid=int(request.form.get('tariff_id','0'))
+                count=int(request.form.get('count','0'))
+                if not 1<=count<=100000:raise ValueError('Jumlah harus 1 sampai 100.000.')
+                # Shared atomic allocation for EVERY tariff, including future tariffs.
+                # PostgreSQL uses a single UPDATE ... RETURNING statement under a
+                # transaction-scoped advisory lock; SQLite uses BEGIN IMMEDIATE.
+                with connect() as c:
+                    if DB_URL:
+                        c.execute('SELECT pg_advisory_xact_lock(719301)')
+                    else:
+                        c.execute('BEGIN IMMEDIATE')
+                    tariff=c.execute(sql('SELECT id,name FROM tariffs WHERE id=? AND active=1'),(tid,)).fetchone()
+                    if not tariff:
+                        raise ValueError('Paket tidak tersedia atau sudah nonaktif.')
+                    if DB_URL:
+                        updated=c.execute('''WITH picked AS (
+                            SELECT id FROM contacts
+                            WHERE tariff_id IS NULL AND opted_in=1 AND opted_out=0
+                            ORDER BY id LIMIT %s FOR UPDATE
+                        )
+                        UPDATE contacts AS ct SET tariff_id=%s
+                        FROM picked WHERE ct.id=picked.id AND ct.tariff_id IS NULL
+                        RETURNING ct.id''',(count,tid)).fetchall()
+                        assigned=len(updated)
+                    else:
+                        ids=[row['id'] for row in c.execute(
+                            'SELECT id FROM contacts WHERE tariff_id IS NULL AND opted_in=1 AND opted_out=0 ORDER BY id LIMIT ?',
+                            (count,)).fetchall()]
+                        assigned=0
+                        for cid in ids:
+                            result=c.execute('UPDATE contacts SET tariff_id=? WHERE id=? AND tariff_id IS NULL',
+                                             (tid,cid))
+                            assigned+=result.rowcount
+                    if assigned != count:
+                        raise ValueError(f'Stok tersedia hanya {assigned} kontak. Kurangi jumlah alokasi.')
+                    c.commit()
+                audit('central_allocate',f'{tid}:{count}')
+                flash(f'{count} kontak berhasil dialokasikan ke paket.')
+            else:raise ValueError('Aksi tidak dikenal.')
+        except (ValueError,TypeError,UnicodeDecodeError,csv.Error) as e:flash('Gagal: '+str(e))
+        except Exception:
+            app.logger.exception('Import Contacts / alokasi paket gagal')
+            flash('Gagal memproses database. Cek Render Logs untuk detail kesalahan.')
+        return redirect(url_for('database_pusat'))
+    stats=query('SELECT COUNT(*) AS total, COALESCE(SUM(CASE WHEN tariff_id IS NULL AND opted_in=1 AND opted_out=0 THEN 1 ELSE 0 END),0) AS available FROM contacts',one=True)
+    tariffs=query('SELECT t.id,t.name,t.fee,COUNT(c.id) AS n FROM tariffs t LEFT JOIN contacts c ON c.tariff_id=t.id AND c.opted_out=0 GROUP BY t.id,t.name,t.fee ORDER BY t.id')
+    return page('''<h2>🗃️ Import Contacts</h2><p class="section-lead">Superadmin mengunggah kontak berizin satu kali, lalu membagi stok ke paket Keong, Asap, dan Premium. Member tidak bisa membuka halaman ini.</p>
+    <div class="grid"><div class="card"><h3>Total kontak</h3><h1>{{stats.total}}</h1></div><div class="card"><h3>Stok belum dialokasikan</h3><h1>{{stats.available}}</h1></div></div>
+    <div class="card"><h3>⬆ Upload Import Contacts</h3><p><a href="{{url_for('download_contact_template')}}">⬇ Download Template Excel (.xlsx)</a></p><form method="post" enctype="multipart/form-data"><input type="hidden" name="action" value="import"><label>File Excel / CSV / TSV<input type="file" name="file" accept=".xlsx,.csv,.tsv,.txt" required></label><p>Kolom: name, phone, opted_in, source. Kontak harus mempunyai persetujuan yang dapat diverifikasi; nomor duplikat dilewati.</p><button>Upload ke Stok Pusat</button></form></div>
+    <h3>📦 Alokasi per Paket</h3><div class="grid">{% for t in tariffs %}<div class="card tariff-card"><h3>✦ {{t.name}}</h3><h2 class="gold-text">Rp {{'{:,}'.format(t.fee).replace(',','.')}}</h2><p>{{t.n}} kontak aktif</p><form method="post"><input type="hidden" name="action" value="allocate"><input type="hidden" name="tariff_id" value="{{t.id}}"><label>Jumlah kontak dari stok pusat<input type="number" name="count" min="1" max="{{stats.available}}" required></label><button {% if not stats.available %}disabled{% endif %}>Alokasikan Kontak</button></form></div>{% endfor %}</div><p class="section-lead">Alokasi mengambil kontak yang belum ditugaskan. Kontak tidak dipakai di dua paket sekaligus. Data tidak dihapus permanen agar audit dan opt-out tetap berlaku.</p>''',stats=stats,tariffs=tariffs)
+
+@app.route('/tariff',methods=['GET','POST'])
+@admin_only
+def tariff():
+    if request.method=='POST':
+        action=request.form.get('action','')
+        try:
+            if action in ('add_tariff','edit_tariff'):
+                name=request.form.get('name','').strip()[:70]
+                fee=int(request.form.get('fee','-1'))
+                if not name or not 0<=fee<=1000000:raise ValueError('Nama dan nominal tarif tidak valid.')
+                if action=='add_tariff':
+                    query('INSERT INTO tariffs (name,fee,active) VALUES (?,?,1)',(name,fee))
+                else:
+                    tid=int(request.form.get('tariff_id','0'))
+                    query('UPDATE tariffs SET name=?,fee=? WHERE id=?',(name,fee,tid))
+                audit('tariff_saved',name);flash('Tarif berhasil disimpan.')
+            elif action=='delete_tariff':
+                tid=int(request.form.get('tariff_id','0'))
+                used=query('SELECT COUNT(*) AS n FROM contacts WHERE tariff_id=?',(tid,),True)['n']
+                if used:raise ValueError('Tarif masih memiliki kontak. Pindahkan kontak sebelum menghapus.')
+                query('DELETE FROM tariffs WHERE id=?',(tid,));audit('tariff_deleted',str(tid));flash('Tarif dihapus.')
+            elif action=='add_contact':
+                tid=int(request.form.get('tariff_id','0'))
+                if not query('SELECT id FROM tariffs WHERE id=?',(tid,),True):raise ValueError('Tarif tidak ditemukan.')
+                phone=request.form.get('phone','').strip();name=request.form.get('name','').strip()[:100]
+                source=request.form.get('source','').strip()[:250]
+                if not re.fullmatch(r'\+?[0-9]{8,16}',phone) or not source or request.form.get('opted_in')!='yes':raise ValueError('Nomor valid dan bukti persetujuan kontak wajib diisi.')
+                existing=query('SELECT id,opted_out FROM contacts WHERE phone=?',(phone,),True)
+                if existing and existing['opted_out']:raise ValueError('Kontak sudah opt-out, tidak boleh ditambahkan kembali tanpa persetujuan baru yang diverifikasi.')
+                if existing:query('UPDATE contacts SET tariff_id=? WHERE id=?',(tid,existing['id']))
+                else:query('INSERT INTO contacts (name,phone,opted_in,source,tariff_id) VALUES (?,?,1,?,?)',(name or phone,phone,source,tid))
+                audit('tariff_contact_added',str(tid));flash('Kontak berhasil disimpan ke tarif.')
+            elif action=='import_contacts':
+                tid=int(request.form.get('tariff_id','0'))
+                if not query('SELECT id FROM tariffs WHERE id=?',(tid,),True):raise ValueError('Tarif tidak ditemukan.')
+                f=request.files.get('file')
+                if not f or not f.filename:raise ValueError('Pilih file CSV atau TSV terlebih dahulu.')
+                if not f.filename.lower().endswith(('.csv','.tsv','.txt')):raise ValueError('Format file harus .csv, .tsv, atau .txt.')
+                raw=f.read(2*1024*1024+1)
+                if len(raw)>2*1024*1024:raise ValueError('File maksimal 2 MB.')
+                content=raw.decode('utf-8-sig')
+                if not content.strip():raise ValueError('File kosong.')
+                first=next((line for line in content.splitlines() if line.strip()),'')
+                # Tab-delimited Excel exports and ordinary CSV (comma/semicolon) supported.
+                delimiter='\t' if '\t' in first else (';' if first.count(';')>first.count(',') else ',')
+                reader=csv.DictReader(io.StringIO(content,newline=''),delimiter=delimiter)
+                if not reader.fieldnames:raise ValueError('Header tidak ditemukan.')
+                reader.fieldnames=[(h or '').strip().lower() for h in reader.fieldnames]
+                required={'name','phone','opted_in','source'}
+                if not required.issubset(set(reader.fieldnames)):
+                    raise ValueError('Kolom wajib: name, phone, opted_in, source. Pisahkan dengan TAB, koma, atau titik koma.')
+                added=0;duplicate=0;invalid=0;total=0
+                for row in reader:
+                    if not any(v for v in row.values()):continue
+                    total+=1
+                    if total>10000:raise ValueError('Maksimal 10.000 baris per impor.')
+                    phone=(row.get('phone') or '').strip();name=(row.get('name') or '').strip()[:100];source=(row.get('source') or '').strip()[:250]
+                    if not re.fullmatch(r'\+?[0-9]{8,16}',phone) or not source or (row.get('opted_in') or '').strip().lower() not in ('yes','true','1'):
+                        invalid+=1;continue
+                    existing=query('SELECT id FROM contacts WHERE phone=?',(phone,),True)
+                    if existing:duplicate+=1;continue
+                    query('INSERT INTO contacts (name,phone,opted_in,source,tariff_id) VALUES (?,?,1,?,?)',(name or phone,phone,source,tid));added+=1
+                audit('tariff_csv_import',f'{tid}:{added}:{duplicate}:{invalid}')
+                flash(f'Import selesai: {added} ditambahkan, {duplicate} duplikat, {invalid} tidak valid (total {total} baris).')
+            elif action=='optout':
+                cid=int(request.form.get('contact_id','0'))
+                query('UPDATE contacts SET opted_out=1 WHERE id=?',(cid,));audit('contact_optout',str(cid));flash('Kontak di-opt-out.')
+        except (ValueError,TypeError,UnicodeDecodeError) as e:flash('Gagal: '+str(e))
+        return redirect(url_for('tariff'))
+    tariffs=query('SELECT t.*,COUNT(c.id) AS contact_count FROM tariffs t LEFT JOIN contacts c ON c.tariff_id=t.id AND c.opted_out=0 GROUP BY t.id,t.name,t.fee,t.active ORDER BY t.id')
+    contacts=query('SELECT c.*,t.name AS tariff_name FROM contacts c LEFT JOIN tariffs t ON t.id=c.tariff_id ORDER BY c.id DESC LIMIT 300')
+    return page('''<h2>💎 Tarif Pesan & Kontak</h2><p class="section-lead">Setiap kontak berada di satu kategori tarif. Penghasilan mengikuti tarif yang dipilih dan baru dikreditkan setelah ACK_SERVER.</p>
+    <div class="card"><h3>➕ Tambah Tarif Baru</h3><form method="post"><input type="hidden" name="action" value="add_tariff"><label>Nama Tarif<input name="name" placeholder="Contoh: Tarif Rp700" required></label><label>Upah per pesan (Rp)<input name="fee" type="number" min="0" max="1000000" value="700" required></label><button>Tambah Tarif</button></form></div>
+    <div class="grid">{% for t in tariffs %}<div class="card tariff-card"><h3>✦ {{t.name}}</h3><h1 class="gold-text">Rp {{'{:,}'.format(t.fee).replace(',','.')}}</h1><p>{{t.contact_count}} kontak aktif</p><details><summary>✏️ Edit Tarif</summary><form method="post"><input type="hidden" name="action" value="edit_tariff"><input type="hidden" name="tariff_id" value="{{t.id}}"><label>Nama<input name="name" value="{{t.name}}" required></label><label>Tarif (Rp)<input name="fee" type="number" min="0" max="1000000" value="{{t.fee}}" required></label><button>Simpan</button></form></details><details><summary>📦 Alokasi Database</summary><form method="post" action="{{url_for('database_pusat')}}"><input type="hidden" name="action" value="allocate"><input type="hidden" name="tariff_id" value="{{t.id}}"><label>Ambil jumlah kontak dari stok pusat<input name="count" type="number" min="1" step="1" required></label><button>Alokasikan</button></form><p><a href="{{url_for('database_pusat')}}">Buka Import Contact →</a></p></details><form method="post" onsubmit="return confirm('Hapus tarif ini?')"><input type="hidden" name="action" value="delete_tariff"><input type="hidden" name="tariff_id" value="{{t.id}}"><button class="danger-button">Hapus Tarif</button></form></div>{% endfor %}</div>
+    <div class="card"><h3>Daftar Kontak per Tarif</h3><table><tr><th>Nama</th><th>Nomor</th><th>Tarif</th><th>Persetujuan</th><th>Aksi</th></tr>{% for c in contacts %}<tr><td>{{c.name}}</td><td>{{c.phone}}</td><td>{{c.tariff_name or 'Belum dikategorikan'}}</td><td>{{'Opt-out' if c.opted_out else 'Opt-in'}}</td><td>{% if not c.opted_out %}<form method="post"><input type="hidden" name="action" value="optout"><input type="hidden" name="contact_id" value="{{c.id}}"><button>Opt-out</button></form>{% endif %}</td></tr>{% endfor %}</table></div>''',tariffs=tariffs,contacts=contacts)
+
+@app.route('/deliveries',methods=['GET','POST'])
+@admin_only
+def deliveries_view():
+    if request.method=='POST':
+        try:
+            cid=int(request.form.get('contact_id','0'));sid=int(request.form.get('sender_id','0'))
+            message=request.form.get('message','').strip()
+            contact=query('SELECT * FROM contacts WHERE id=? AND opted_in=1 AND opted_out=0',(cid,),True)
+            sender_row=query('SELECT * FROM senders WHERE user_id=? AND consent=1',(sid,),True)
+            if not contact or not sender_row or not message or len(message)>2000:raise ValueError('Kontak/sender tidak valid, izin tidak aktif, atau pesan kosong/terlalu panjang.')
+            status=gateway('GET',f'/session/{sid}',allow_error=True)
+            if status.get('status')!='ready':raise ValueError('Sender belum terhubung atau gateway belum aktif.')
+            result=gateway('POST','/send',{'user_id':sid,'phone':contact['phone'],'message':message})
+            fee_row=query('SELECT t.fee FROM tariffs t JOIN contacts c ON c.tariff_id=t.id WHERE c.id=?',(cid,),True)
+            if not fee_row:raise ValueError('Kontak belum memiliki tarif. Atur di menu Tarif Pesan.')
+            fee=int(fee_row['fee'])
+            # 'accepted' is not the same as confirmed delivered; fee only charged on a confirmed delivery.
+            query('INSERT INTO deliveries (contact_id,sender_id,message,status,fee,created_at,provider_id) VALUES (?,?,?,?,?,?,?)',(cid,sid,message,'submitted',fee,now(),result.get('message_id','')))
+            if result.get('message_id'):
+                reconcile_ack(result['message_id'])
+            audit('message_submitted',f'contact={cid},sender={sid}')
+            flash('Pesan dikirim ke gateway. Saldo bertambah otomatis setelah ACK_SERVER terkonfirmasi.')
+        except Exception as exc:flash('Gagal mengirim: '+str(exc))
+    contacts=query('SELECT c.id,c.name,c.phone,t.name AS tariff_name,t.fee FROM contacts c JOIN tariffs t ON t.id=c.tariff_id WHERE c.opted_in=1 AND c.opted_out=0 ORDER BY c.id DESC LIMIT 200')
+    senders=query('SELECT s.user_id,u.username FROM senders s JOIN users u ON u.id=s.user_id WHERE s.consent=1 ORDER BY s.user_id')
+    items=query('SELECT d.*,c.name AS contact_name,u.username AS sender_name FROM deliveries d JOIN contacts c ON c.id=d.contact_id JOIN users u ON u.id=d.sender_id ORDER BY d.id DESC LIMIT 100')
+    return page('''<h2>Pengiriman Manual</h2><div class="card"><p>Pengiriman satu kontak per tindakan admin. Hanya untuk kontak yang telah opt-in. Status submitted bukan bukti pesan diterima.</p><form method="post"><label>Kontak<select name="contact_id" required>{% for c in contacts %}<option value="{{c.id}}">{{c.name}} ({{c.phone}}) — {{c.tariff_name}} Rp{{c.fee}}</option>{% endfor %}</select></label><label>Sender berizin<select name="sender_id" required>{% for s in senders %}<option value="{{s.user_id}}">{{s.username}}</option>{% endfor %}</select></label><label>Pesan<textarea name="message" rows="5" maxlength="2000" required></textarea></label><button>Kirim Satu Pesan</button></form></div><div class="card"><h3>Riwayat</h3><table><tr><th>Waktu</th><th>Kontak</th><th>Sender</th><th>Status</th><th>Tarif referensi</th></tr>{% for x in items %}<tr><td>{{x.created_at}}</td><td>{{x.contact_name}}</td><td>{{x.sender_name}}</td><td>{{x.status}}</td><td>Rp {{x.fee}}</td></tr>{% endfor %}</table><p>Penghasilan pekerja dihitung otomatis setelah ACK_SERVER terkonfirmasi.</p></div>''',contacts=contacts,senders=senders,items=items)
+
+
+# Withdraw requests are manual payout records; they never initiate a bank transfer.
+BANKS = ('BCA','BRI','BNI','Mandiri','CIMB Niaga','BSI','Permata','Bank Lain')
+EWALLETS = ('DANA','OVO','GoPay','ShopeePay','LinkAja')
+def min_withdraw():
+    row=query('SELECT value FROM settings WHERE key=?',('min_withdraw',),True)
+    try:return max(1,int(row['value'])) if row else 10000
+    except (ValueError,TypeError):return 10000
+
+def withdraw_schedule():
+    def setting(key,default):
+        row=query('SELECT value FROM settings WHERE key=?',(key,),True)
+        return row['value'] if row else default
+    return setting('withdraw_start','09:00'),setting('withdraw_end','21:00'),setting('withdraw_enabled','1')=='1'
+
+def withdraw_open():
+    start,end,enabled=withdraw_schedule()
+    current=datetime.now(ZoneInfo('Asia/Jakarta')).time()
+    begin=clock_time.fromisoformat(start)
+    finish=clock_time.fromisoformat(end)
+    within=begin<=current<=finish if begin<=finish else (current>=begin or current<=finish)
+    return enabled and within
+
+def set_setting(key,value):
+    if query('SELECT key FROM settings WHERE key=?',(key,),True):
+        query('UPDATE settings SET value=? WHERE key=?',(value,key))
+    else:
+        query('INSERT INTO settings (key,value) VALUES (?,?)',(key,value))
+
+def wallet_totals(uid):
+    row=query('SELECT COALESCE(SUM(amount),0) AS total FROM worker_earnings WHERE user_id=?',(uid,),True)
+    paid=query("SELECT COALESCE(SUM(amount),0) AS total FROM withdrawals WHERE user_id=? AND status IN ('pending','approved','paid')",(uid,),True)
+    return int(row['total']), int(paid['total'])
+
+@app.route('/withdraw',methods=['GET','POST'])
+@login_required
+def withdraw_worker():
+    if session.get('role')!='worker':return redirect(url_for('withdraw_admin'))
+    uid=session['uid']
+    if request.method=='POST':
+        action=request.form.get('action')
+        if action=='account':
+            method=request.form.get('method','');provider=request.form.get('provider','').strip();number=request.form.get('number','').strip();holder=request.form.get('holder','').strip()
+            allowed=BANKS if method=='Bank' else EWALLETS if method=='E-Wallet' else ()
+            if provider not in allowed or not re.fullmatch(r'[0-9]{8,24}',number) or not (3<=len(holder)<=100):flash('Data rekening tidak valid. Gunakan nomor 8-24 digit dan nama pemilik rekening.')
+            else:
+                query('INSERT INTO payout_accounts (user_id,method,provider,account_number,account_name,created_at) VALUES (?,?,?,?,?,?)',(uid,method,provider,number,holder,now()))
+                audit('payout_account_added',method+' '+provider);flash('Rekening penarikan disimpan.')
+        elif action=='request':
+            try:
+                if not withdraw_open():raise ValueError('Pengajuan withdraw sedang ditutup. Periksa jadwal WIB yang ditentukan admin.')
+                aid=int(request.form.get('account_id','0'));amount=int(request.form.get('amount','0'))
+                account=query('SELECT id FROM payout_accounts WHERE id=? AND user_id=?',(aid,uid),True)
+                total,reserved=wallet_totals(uid)
+                if not account or amount<min_withdraw() or amount>total-reserved:raise ValueError('Rekening tidak sesuai, nominal di bawah minimal withdraw, atau saldo tersedia tidak mencukupi.')
+                query('INSERT INTO withdrawals (user_id,payout_account_id,amount,status,requested_at) VALUES (?,?,?,?,?)',(uid,aid,amount,'pending',now()))
+                audit('withdraw_requested',str(amount));flash('Permintaan withdraw dikirim untuk ditinjau admin.')
+            except (ValueError,TypeError) as e:flash('Withdraw gagal: '+str(e))
+    accounts=query('SELECT * FROM payout_accounts WHERE user_id=? ORDER BY id DESC',(uid,))
+    requests=query('SELECT w.*,p.provider,p.account_number FROM withdrawals w JOIN payout_accounts p ON p.id=w.payout_account_id WHERE w.user_id=? ORDER BY w.id DESC',(uid,))
+    earned,reserved=wallet_totals(uid)
+    start,end,enabled=withdraw_schedule()
+    is_open=withdraw_open()
+    return page('''<h2>Withdraw Pekerja</h2><div class="grid"><div class="card"><span class="muted">Total penghasilan tercatat</span><h2>Rp {{'{:,}'.format(earned).replace(',','.')}}</h2></div><div class="card"><span class="muted">Saldo tersedia</span><h2>Rp {{'{:,}'.format(earned-reserved).replace(',','.')}}</h2></div></div><div class="card"><h3>Tambah Bank / E-Wallet</h3><form method="post"><input type="hidden" name="action" value="account"><label>Jenis<select name="method" id="paymethod" onchange="switchProviders()"><option>Bank</option><option>E-Wallet</option></select></label><label>Bank / E-Wallet<select name="provider" id="payprovider"></select></label><label>Nomor rekening / akun<input name="number" inputmode="numeric" required></label><label>Nama pemilik<input name="holder" required></label><button>Simpan Rekening</button></form></div><div class="card"><h3>Ajukan Withdraw</h3><p><strong>Jadwal: {{start}}–{{end}} WIB</strong> (Asia/Jakarta) • {% if is_open %}BUKA{% else %}TUTUP{% endif %}</p><p>Minimal Rp {{'{:,}'.format(minimum).replace(',','.')}}. Pencairan dilakukan manual oleh admin setelah diverifikasi.</p><form method="post"><input type="hidden" name="action" value="request"><label>Rekening Tujuan<select name="account_id" required>{% for a in accounts %}<option value="{{a.id}}">{{a.provider}} ••••{{a.account_number[-4:]}} ({{a.account_name}})</option>{% endfor %}</select></label><label>Nominal (Rp)<input type="number" min="{{minimum}}" name="amount" required></label><button {% if not accounts or not is_open %}disabled{% endif %}>Ajukan Withdraw</button></form></div><div class="card"><h3>Riwayat Withdraw</h3><table><tr><th>Tanggal</th><th>Tujuan</th><th>Nominal</th><th>Status</th><th>Catatan</th></tr>{% for w in requests %}<tr><td>{{w.requested_at}}</td><td>{{w.provider}} ••••{{w.account_number[-4:]}}</td><td>Rp {{w.amount}}</td><td>{{w.status}}</td><td>{{w.admin_note or '-'}}</td></tr>{% endfor %}</table></div><script>const providers={Bank:{{banks|tojson}},'E-Wallet':{{ewallets|tojson}}};function switchProviders(){const m=document.getElementById('paymethod').value,p=document.getElementById('payprovider');p.replaceChildren();(providers[m]||[]).forEach(x=>{let o=document.createElement('option');o.value=x;o.textContent=x;p.appendChild(o)})}switchProviders()</script>''',accounts=accounts,requests=requests,earned=earned,reserved=reserved,banks=BANKS,ewallets=EWALLETS,minimum=min_withdraw(),start=start,end=end,is_open=is_open)
+
+@app.route('/api/admin/withdraw-pending')
+@admin_only
+def withdraw_pending_api():
+    row=query("SELECT COUNT(*) AS n,COALESCE(MAX(id),0) AS latest FROM withdrawals WHERE status='pending'",one=True)
+    return {'count':row['n'],'latest_id':row['latest']},200,{'Cache-Control':'no-store'}
+
+@app.route('/admin/withdraw',methods=['GET','POST'])
+@admin_only
+def withdraw_admin():
+    if request.method=='POST' and request.form.get('action')=='withdraw_schedule':
+        start=request.form.get('start','');end=request.form.get('end','')
+        enabled='1' if request.form.get('enabled')=='1' else '0'
+        try:
+            if not re.fullmatch(r'(?:[01]\d|2[0-3]):[0-5]\d',start) or not re.fullmatch(r'(?:[01]\d|2[0-3]):[0-5]\d',end) or start==end:
+                raise ValueError('Jam tidak valid atau sama.')
+            set_setting('withdraw_start',start);set_setting('withdraw_end',end);set_setting('withdraw_enabled',enabled)
+            audit('withdraw_schedule_updated',f'{start}-{end} WIB, enabled={enabled}')
+            flash('Jadwal withdraw berhasil disimpan (WIB).')
+        except ValueError as e:flash(str(e))
+        return redirect(url_for('withdraw_admin'))
+    if request.method=='POST' and request.form.get('action')=='min_withdraw':
+        try:
+            amount=int(request.form.get('minimum','0'))
+            if not 1<=amount<=1000000000:raise ValueError()
+            if query('SELECT key FROM settings WHERE key=?',('min_withdraw',),True):query('UPDATE settings SET value=? WHERE key=?',(str(amount),'min_withdraw'))
+            else:query('INSERT INTO settings (key,value) VALUES (?,?)',('min_withdraw',str(amount)))
+            audit('min_withdraw_updated',str(amount));flash('Minimal withdraw berhasil diperbarui.')
+        except (ValueError,TypeError):flash('Minimal withdraw harus antara Rp1 sampai Rp1.000.000.000.')
+        return redirect(url_for('withdraw_admin'))
+    if request.method=='POST':
+        action=request.form.get('action','')
+        if action=='earning':
+            try:
+                uid=int(request.form.get('user_id','0'));amount=int(request.form.get('amount','0'));note=request.form.get('note','').strip()
+                user=query('SELECT id FROM users WHERE id=? AND role=?',(uid,'worker'),True)
+                if not user or not (0<amount<=100000000) or not note:raise ValueError('Pekerja, nominal atau keterangan tidak valid.')
+                query('INSERT INTO worker_earnings (user_id,amount,note,created_at) VALUES (?,?,?,?)',(uid,amount,note,now()))
+                audit('earning_added',f'worker={uid},amount={amount}');flash('Penghasilan pekerja berhasil dicatat.')
+            except (ValueError,TypeError) as e:flash('Gagal: '+str(e))
+        elif action in ('approved','rejected','paid'):
+            try:
+                wid=int(request.form.get('withdraw_id','0'));note=request.form.get('note','').strip()[:300]
+                row=query('SELECT status FROM withdrawals WHERE id=?',(wid,),True)
+                allowed={'pending':('approved','rejected'),'approved':('paid','rejected')}
+                if not row or action not in allowed.get(row['status'],()):raise ValueError('Perubahan status tidak diperbolehkan.')
+                if action=='paid' and not note:raise ValueError('Masukkan referensi transfer pada catatan untuk menandai sudah dibayar.')
+                query('UPDATE withdrawals SET status=?,processed_at=?,processed_by=?,admin_note=? WHERE id=?',(action,now(),session['uid'],note,wid))
+                audit('withdraw_'+action,str(wid));flash('Status withdraw diperbarui. Sistem tidak melakukan transfer otomatis.')
+            except (ValueError,TypeError) as e:flash('Gagal: '+str(e))
+    workers=query("SELECT id,username FROM users WHERE role='worker' ORDER BY username")
+    items=query('SELECT w.*,u.username,p.provider,p.method,p.account_number,p.account_name FROM withdrawals w JOIN users u ON u.id=w.user_id JOIN payout_accounts p ON p.id=w.payout_account_id ORDER BY w.id DESC LIMIT 200')
+    start,end,enabled=withdraw_schedule()
+    pending_count=sum(1 for item in items if item['status']=='pending')
+    return page('''<h2>Manajemen Withdraw</h2><div class="card"><h3>Permintaan Withdraw ({{pending_count}} menunggu)</h3><p>Periksa identitas dan rekening sebelum transfer manual. Tombol Dibayar hanya untuk pencatatan transfer yang sudah dilakukan di luar aplikasi.</p><table><tr><th>Pekerja</th><th>Tujuan</th><th>Nominal</th><th>Status</th><th>Tindakan</th></tr>{% for w in items %}<tr><td>{{w.username}}</td><td>{{w.method}} {{w.provider}}<br>{{w.account_name}}<br>{{w.account_number}}</td><td>Rp {{w.amount}}</td><td>{{w.status}}</td><td>{% if w.status in ['pending','approved'] %}<form method="post"><input type="hidden" name="withdraw_id" value="{{w.id}}"><input name="note" placeholder="Catatan / referensi transfer">{% if w.status=='pending' %}<button name="action" value="approved">Setujui</button>{% else %}<button name="action" value="paid">Tandai Dibayar</button>{% endif %}<button name="action" value="rejected">Tolak</button></form>{% else %}{{w.admin_note or '-'}}{% endif %}</td></tr>{% endfor %}</table></div><div class="card"><h3>Jadwal Pengajuan Withdraw</h3><p>Zona waktu Asia/Jakarta (WIB). Mendukung jadwal melewati tengah malam, misalnya 20:00–02:00.</p><form method="post"><input type="hidden" name="action" value="withdraw_schedule"><label>Mulai (WIB)<input type="time" name="start" value="{{start}}" required></label><label>Selesai (WIB)<input type="time" name="end" value="{{end}}" required></label><label>Pengajuan diaktifkan<select name="enabled"><option value="1" {% if enabled %}selected{% endif %}>Ya</option><option value="0" {% if not enabled %}selected{% endif %}>Tidak, tutup sementara</option></select></label><button>Simpan Jadwal Withdraw</button></form></div><div class="card"><h3>Pengaturan Minimal Withdraw</h3><p>Minimal withdraw saat ini: <strong>Rp {{'{:,}'.format(minimum).replace(',','.')}}</strong></p><form method="post"><input type="hidden" name="action" value="min_withdraw"><label>Minimal Withdraw (Rp)<input type="number" name="minimum" min="1" max="1000000000" value="{{minimum}}" required></label><button>Simpan Minimal Withdraw</button></form></div><div class="card"><h3>Catat Penghasilan Pekerja</h3><p class="muted">Tambahan manual untuk bonus atau koreksi terverifikasi. Penghasilan pesan ACK_SERVER tercatat otomatis sesuai tarif kontak.</p><form method="post"><input type="hidden" name="action" value="earning"><label>Pekerja<select name="user_id">{% for w in workers %}<option value="{{w.id}}">{{w.username}}</option>{% endfor %}</select></label><label>Nominal (Rp)<input type="number" name="amount" min="1" required></label><label>Keterangan<input name="note" placeholder="Contoh: Insentif Oktober" required></label><button>Tambahkan Penghasilan</button></form></div>''',workers=workers,items=items,minimum=min_withdraw(),start=start,end=end,enabled=enabled,pending_count=pending_count)
+
+
+# Telegram Bot API. Configure token and webhook secret in Render Environment only.
+def telegram_api(method,payload):
+    token=os.environ.get('TELEGRAM_BOT_TOKEN','').strip()
+    if not token:raise RuntimeError('TELEGRAM_BOT_TOKEN belum diatur')
+    data=json.dumps(payload).encode('utf-8')
+    req=urllib.request.Request('https://api.telegram.org/bot'+token+'/'+method,data=data,headers={'Content-Type':'application/json'},method='POST')
+    with urllib.request.urlopen(req,timeout=12) as response:
+        result=json.load(response)
+    if not result.get('ok'):raise RuntimeError('Telegram API error')
+    return result
+
+def tg_send(chat_id,text):
+    return telegram_api('sendMessage',{'chat_id':chat_id,'text':text[:4000]})
+
+def tg_log(chat_id,direction,text,update_id=None):
+    query('INSERT INTO telegram_messages (chat_id,direction,text,created_at,update_id) VALUES (?,?,?,?,?)',(str(chat_id),direction,text[:4000],now(),str(update_id) if update_id is not None else None))
+
+@app.route('/telegram/webhook',methods=['POST'])
+def telegram_webhook():
+    secret=os.environ.get('TELEGRAM_WEBHOOK_SECRET','')
+    if not secret or not hmac.compare_digest(request.headers.get('X-Telegram-Bot-Api-Secret-Token',''),secret):abort(403)
+    data=request.get_json(silent=True)
+    if not isinstance(data,dict):abort(400)
+    msg=data.get('message') or {}
+    chat=msg.get('chat') or {}
+    if chat.get('type')!='private' or not isinstance(msg.get('text'),str):return jsonify(ok=True)
+    chat_id=str(chat.get('id',''))
+    update_id=str(data.get('update_id',''))
+    if not chat_id or not update_id:return jsonify(ok=True)
+    if query('SELECT id FROM telegram_messages WHERE update_id=?',(update_id,),True):return jsonify(ok=True)
+    sender=msg.get('from') or {}
+    username=sender.get('username','')[:80]
+    full_name=(' '.join(filter(None,[sender.get('first_name',''),sender.get('last_name','')]))).strip()[:120]
+    text=msg['text'][:4000]
+    existing=query('SELECT id FROM telegram_chats WHERE chat_id=?',(chat_id,),True)
+    if existing:
+        query('UPDATE telegram_chats SET username=?,full_name=?,last_message=?,last_at=?,unread=unread+1,status=? WHERE chat_id=?',(username,full_name,text[:160],now(),'open',chat_id))
+    else:
+        query('INSERT INTO telegram_chats (chat_id,username,full_name,last_message,last_at,unread,status) VALUES (?,?,?,?,?,?,?)',(chat_id,username,full_name,text[:160],now(),1,'open'))
+    tg_log(chat_id,'in',text,update_id)
+    response=None
+    if text.startswith('/start'):
+        if 'forgot_password' in text:
+            response=setting_value('bot_forgot','🔐 LUPA PASSWORD — SKBLAST\nKirim username SKBLAST Anda. Admin akan membantu verifikasi akun. Jangan kirim password atau OTP.')
+        else:response=setting_value('bot_welcome','👋 Selamat datang di SKBLAST Customer Service. Tulis pertanyaan Anda atau ketik LUPA PASSWORD.')
+    else:
+        replies=query('SELECT trigger_text,message FROM inbox_replies WHERE enabled=1 AND kind=?',('auto',))
+        for r in replies:
+            if r['trigger_text'] and r['trigger_text'].strip().lower() in text.lower():response=r['message'];break
+        if not response and 'lupa password' in text.lower():response=setting_value('bot_forgot','🔐 LUPA PASSWORD — SKBLAST\nKirim username SKBLAST Anda. Admin akan membantu verifikasi akun. Jangan kirim password atau OTP.')
+    if response:
+        try:tg_send(chat_id,response);tg_log(chat_id,'out',response)
+        except Exception:app.logger.exception('Telegram auto reply failed')
+    return jsonify(ok=True)
+
+@app.route('/forgot-password')
+def forgot_password():
+    bot=os.environ.get('TELEGRAM_BOT_USERNAME','').strip().lstrip('@')
+    if not re.fullmatch(r'[a-zA-Z0-9_]{5,32}',bot):
+        return page('<div class="card"><h2>Lupa Password</h2><p>Bot bantuan belum diaktifkan. Hubungi Customer Service.</p></div>')
+    return redirect('https://t.me/'+bot+'?start=forgot_password')
+
+@app.route('/change-password',methods=['GET','POST'])
+@login_required
+def change_password():
+    u=query('SELECT must_change_password FROM users WHERE id=?',(session['uid'],),True)
+    if request.method=='POST':
+        verify_csrf()
+        new=request.form.get('password','')
+        if len(new)<10 or new!=request.form.get('confirm',''):flash('Password minimal 10 karakter dan konfirmasi harus sama.')
+        else:
+            query('UPDATE users SET password_hash=?,must_change_password=0 WHERE id=?',(generate_password_hash(new),session['uid']))
+            audit('password_changed');flash('Password berhasil diperbarui.');return redirect(url_for('dashboard'))
+    return page('''<div class="card"><h2>Ganti Password</h2><p>Gunakan password baru minimal 10 karakter.</p><form method="post"><input type="hidden" name="csrf_token" value="{{csrf_token()}}"><label>Password baru<input type="password" name="password" minlength="10" required></label><label>Ulangi password<input type="password" name="confirm" minlength="10" required></label><button>Simpan Password</button></form></div>''')
+
+@app.before_request
+def enforce_password_change():
+    if session.get('uid') and request.endpoint not in ('change_password','logout','static'):
+        user=query('SELECT must_change_password FROM users WHERE id=?',(session['uid'],),True)
+        if user and user.get('must_change_password'):return redirect(url_for('change_password'))
+
+@app.route('/admin/referrals',methods=['GET','POST'])
+@admin_only
+def referral_admin():
+    created=None
+    if request.method=='POST':
+        verify_csrf()
+        username=request.form.get('username','').strip().lower()
+        password=request.form.get('password','')
+        if not re.fullmatch(r'[a-z0-9_]{3,32}',username): flash('Username referral tidak valid.')
+        elif len(password)<10: flash('Password minimal 10 karakter.')
+        elif query('SELECT id FROM users WHERE username=?',(username,),True): flash('Username sudah digunakan.')
+        else:
+            code='WF'+secrets.token_hex(4).upper()
+            while query('SELECT id FROM users WHERE own_referral_code=?',(code,),True): code='WF'+secrets.token_hex(4).upper()
+            query('INSERT INTO users (username,password_hash,role,created_at,own_referral_code) VALUES (?,?,?,?,?)',(username,generate_password_hash(password),'worker',now(),code))
+            u=query('SELECT id FROM users WHERE username=?',(username,),True)
+            query('INSERT INTO senders (user_id,display_name) VALUES (?,?)',(u['id'],username))
+            audit('referral_partner_created',f'user_id={u["id"]},code={code}')
+            created={'username':username,'code':code,'link':request.url_root.rstrip('/')+'/register?ref='+code}
+            flash('Akun Referral Partner berhasil dibuat.')
+    partners=query("SELECT u.id,u.username,u.own_referral_code,u.created_at,(SELECT COUNT(*) FROM users r WHERE r.referred_by_user_id=u.id) AS referred_count FROM users u WHERE u.own_referral_code IS NOT NULL ORDER BY u.id DESC")
+    return page('''<h2>Referral Partner</h2><p class="section-lead">Hanya Superadmin yang dapat membuat akun Referral Partner. Partner tetap dapat memakai sender SKBLAST seperti member biasa.</p>
+    {% if created %}<div class="card"><h3>Referral Partner berhasil dibuat</h3><p>Username: <strong>{{created.username}}</strong></p><p>Kode Referral: <strong>{{created.code}}</strong></p><label>Link pendaftaran<input readonly value="{{created.link}}" onclick="this.select()"></label><button type="button" onclick="navigator.clipboard.writeText({{created.link|tojson}}).then(()=>alert('Link disalin'))">Salin Link Referral</button></div>{% endif %}
+    <div class="card"><h3>Buat Referral Partner</h3><form method="post"><input type="hidden" name="csrf_token" value="{{csrf_token()}}"><label>Username<input name="username" required maxlength="32"></label><label>Password awal<input name="password" type="password" minlength="10" required></label><button>Buat Akun Referral</button></form></div>
+    <div class="card"><h3>Daftar Referral Partner</h3><table><tr><th>Username</th><th>Kode</th><th>Pengguna Terdaftar</th><th>Dibuat</th><th>Link</th></tr>{% for p in partners %}<tr><td>{{p.username}}</td><td>{{p.own_referral_code}}</td><td>{{p.referred_count}}</td><td>{{p.created_at}}</td><td><a href="{{request.url_root}}register?ref={{p.own_referral_code}}">Buka link</a></td></tr>{% else %}<tr><td colspan="5">Belum ada Referral Partner.</td></tr>{% endfor %}</table></div>''',partners=partners,created=created)
+
+@app.route('/admin/members',methods=['GET','POST'])
+@admin_only
+def member_admin():
+    temp=None
+    if request.method=='POST':
+        verify_csrf()
+        uid=request.form.get('user_id','')
+        u=query('SELECT id,username FROM users WHERE id=? AND role=?',(uid,'worker'),True)
+        if not u:abort(404)
+        temp=secrets.token_urlsafe(12)
+        query('UPDATE users SET password_hash=?,must_change_password=1 WHERE id=?',(generate_password_hash(temp),uid))
+        query('INSERT INTO password_reset_logs (user_id,admin_id,created_at) VALUES (?,?,?)',(uid,session['uid'],now()))
+        audit('reset_password','member_id='+str(uid))
+        flash('Password sementara hanya ditampilkan sekali. Verifikasi identitas sebelum member diberi akses.')
+    users=query('SELECT id,username,telegram_username FROM users WHERE role=? ORDER BY id DESC',('worker',))
+    return page('''<h2>Manajemen Member</h2>{% if temp %}<div class="card"><h3>Password Sementara (salin sekarang)</h3><code>{{temp}}</code><p>Member wajib mengganti password saat login.</p></div>{% endif %}<div class="card"><table><tr><th>Username</th><th>Telegram</th><th>Reset Password</th></tr>{% for u in users %}<tr><td>{{u.username}}</td><td>@{{u.telegram_username or '-'}}</td><td><form method="post" onsubmit="return confirm('Reset password member ini? Pastikan identitasnya sudah diverifikasi.')"><input type="hidden" name="csrf_token" value="{{csrf_token()}}"><input type="hidden" name="user_id" value="{{u.id}}"><button>Reset Password</button></form></td></tr>{% endfor %}</table></div>''',users=users,temp=temp)
+
+@app.route('/api/admin/telegram-unread')
+@admin_only
+def telegram_unread():
+    r=query('SELECT COALESCE(SUM(unread),0) AS unread FROM telegram_chats',one=True)
+    last=query('SELECT COALESCE(MAX(id),0) AS latest_id FROM telegram_messages WHERE direction=?',('in',),True)
+    return jsonify(unread=r['unread'],latest_id=last['latest_id'])
+
+@app.route('/admin/telegram',methods=['GET','POST'])
+@admin_only
+def telegram_inbox():
+    selected=request.values.get('chat_id','')
+    if request.method=='POST':
+        verify_csrf()
+        chat=query('SELECT * FROM telegram_chats WHERE chat_id=?',(selected,),True)
+        if not chat:abort(404)
+        action=request.form.get('action','reply')
+        if action=='reply':
+            text=request.form.get('message','').strip()
+            if not text or len(text)>4000:flash('Pesan harus 1-4000 karakter.')
+            else:
+                try:tg_send(selected,text);tg_log(selected,'out',text);audit('telegram_reply',selected);flash('Balasan terkirim.')
+                except Exception:app.logger.exception('Telegram reply failed');flash('Gagal mengirim pesan. Periksa token dan status bot.')
+        elif action=='status':
+            status=request.form.get('status','open')
+            if status in ('open','handled','closed'):query('UPDATE telegram_chats SET status=? WHERE chat_id=?',(status,selected))
+        return redirect(url_for('telegram_inbox',chat_id=selected))
+    chats=query('SELECT * FROM telegram_chats ORDER BY last_at DESC LIMIT 150')
+    if not selected and chats:selected=chats[0]['chat_id']
+    messages=[]
+    if selected:
+        if not query('SELECT id FROM telegram_chats WHERE chat_id=?',(selected,),True):abort(404)
+        query('UPDATE telegram_chats SET unread=0 WHERE chat_id=?',(selected,))
+        messages=query('SELECT * FROM telegram_messages WHERE chat_id=? ORDER BY id DESC LIMIT 100',(selected,))[::-1]
+    quick=query('SELECT * FROM inbox_replies WHERE enabled=1 AND kind=? ORDER BY id DESC',('quick',))
+    return page('''<h2>✈️ Telegram Inbox</h2><p class="muted">Chat masuk dari bot SKBLAST. Refresh otomatis setiap 15 detik.</p><div class="tg-layout"><div class="card"><h3>Daftar Chat</h3>{% for c in chats %}<a class="tg-chat" href="{{url_for('telegram_inbox',chat_id=c.chat_id)}}"><strong>{{c.full_name or c.username or c.chat_id}}</strong>{% if c.unread %}<b> {{c.unread}} baru</b>{% endif %}<small>@{{c.username or '-'}} · {{c.status}}</small><span>{{c.last_message or ''}}</span></a>{% else %}<p>Belum ada chat. Minta member menekan Start di bot Telegram.</p>{% endfor %}</div><div class="card"><h3>Chat {{selected}}</h3><div class="tg-messages">{% for m in messages %}<div class="tg-msg {{'out' if m.direction=='out' else 'in'}}"><small>{{'Admin/Bot' if m.direction=='out' else 'Member'}} · {{m.created_at}}</small><p>{{m.text}}</p></div>{% endfor %}</div>{% if selected %}<form method="post"><input type="hidden" name="csrf_token" value="{{csrf_token()}}"><input type="hidden" name="chat_id" value="{{selected}}"><label>Quick Reply<select id="quick" onchange="if(this.value)document.getElementById('tg-message').value=this.value"><option value="">Pilih template</option>{% for q in quick %}<option value="{{q.message}}">{{q.title}}</option>{% endfor %}</select></label><label>Balas pesan<textarea id="tg-message" name="message" maxlength="4000" required rows="3"></textarea></label><button name="action" value="reply">Kirim Balasan</button></form><form method="post"><input type="hidden" name="csrf_token" value="{{csrf_token()}}"><input type="hidden" name="chat_id" value="{{selected}}"><select name="status"><option value="open">Baru</option><option value="handled">Ditangani</option><option value="closed">Selesai</option></select><button name="action" value="status">Simpan Status</button></form>{% endif %}</div></div><script>setTimeout(()=>{if(!document.activeElement||!['TEXTAREA','INPUT','SELECT'].includes(document.activeElement.tagName))location.reload()},15000)</script>''',chats=chats,selected=selected,messages=messages,quick=quick)
+
+@app.route('/admin/inbox-settings',methods=['GET','POST'])
+@admin_only
+def inbox_settings():
+    if request.method=='POST':
+        app.logger.info('sender_post_received user_id=%s content_type=%s',uid,request.content_type)
+        verify_csrf()
+        action=request.form.get('action','')
+        if action=='settings':
+            tg=request.form.get('cs_telegram','').strip().lstrip('@')
+            wa=re.sub(r'\\D','',request.form.get('cs_whatsapp',''))
+            if tg and not re.fullmatch(r'[A-Za-z0-9_]{5,32}',tg):flash('Username Telegram tidak valid.')
+            elif wa and not re.fullmatch(r'\\d{8,16}',wa):flash('Nomor WhatsApp tidak valid.')
+            else:
+                for key,value in [('cs_telegram',tg),('cs_whatsapp',wa),('bot_welcome',request.form.get('bot_welcome','')[:4000]),('bot_forgot',request.form.get('bot_forgot','')[:4000])]:
+                    query('DELETE FROM settings WHERE key=?',(key,))
+                    query('INSERT INTO settings (key,value) VALUES (?,?)',(key,value))
+                flash('Setting Inbox berhasil disimpan.')
+        elif action=='add_reply':
+            title=request.form.get('title','').strip()[:80]
+            trigger=request.form.get('trigger','').strip()[:80]
+            message=request.form.get('message','').strip()[:4000]
+            kind=request.form.get('kind','quick')
+            if title and message and kind in ('quick','auto') and (kind=='quick' or trigger):
+                query('INSERT INTO inbox_replies (title,trigger_text,message,enabled,kind) VALUES (?,?,?,?,?)',(title,trigger,message,1,kind));flash('Template ditambahkan.')
+            else:flash('Judul dan pesan wajib diisi; auto reply membutuhkan kata kunci.')
+        elif action=='delete_reply':
+            query('DELETE FROM inbox_replies WHERE id=?',(request.form.get('reply_id',''),));flash('Template dihapus.')
+        elif action=='toggle_reply':
+            query('UPDATE inbox_replies SET enabled=CASE WHEN enabled=1 THEN 0 ELSE 1 END WHERE id=?',(request.form.get('reply_id',''),));flash('Status template diperbarui.')
+        audit('inbox_settings',action)
+        return redirect(url_for('inbox_settings'))
+    replies=query('SELECT * FROM inbox_replies ORDER BY id DESC')
+    return page('''<h2>⚙️ Setting Inbox & Customer Service</h2><div class="card"><h3>Kontak CS & Balasan Utama</h3><p class="muted">Token bot disimpan di Render Environment, bukan di formulir ini.</p><form method="post"><input type="hidden" name="csrf_token" value="{{csrf_token()}}"><input type="hidden" name="action" value="settings"><label>Telegram CS (username bot)<input name="cs_telegram" value="{{tg}}" placeholder="skblast_support_bot"></label><label>WhatsApp CS (opsional)<input name="cs_whatsapp" value="{{wa}}" placeholder="62812..."></label><label>Pesan sambutan /start<textarea name="bot_welcome" rows="4">{{welcome}}</textarea></label><label>Balasan Lupa Password<textarea name="bot_forgot" rows="4">{{forgot}}</textarea></label><button>Simpan Pengaturan</button></form></div><div class="card"><h3>Tambah Quick Reply / Auto Reply</h3><form method="post"><input type="hidden" name="csrf_token" value="{{csrf_token()}}"><input type="hidden" name="action" value="add_reply"><label>Judul<input name="title" required maxlength="80"></label><label>Jenis<select name="kind"><option value="quick">Quick Reply (dipilih admin)</option><option value="auto">Auto Reply (kata kunci member)</option></select></label><label>Kata kunci (wajib untuk Auto Reply)<input name="trigger" maxlength="80"></label><label>Isi pesan<textarea name="message" required maxlength="4000" rows="4"></textarea></label><button>Tambah Balasan</button></form></div><div class="card"><h3>Daftar Balasan</h3><table><tr><th>Judul</th><th>Jenis</th><th>Kata Kunci</th><th>Status</th><th>Aksi</th></tr>{% for r in replies %}<tr><td>{{r.title}}</td><td>{{r.kind}}</td><td>{{r.trigger_text or '-'}}</td><td>{{'Aktif' if r.enabled else 'Nonaktif'}}</td><td><form method="post"><input type="hidden" name="csrf_token" value="{{csrf_token()}}"><input type="hidden" name="reply_id" value="{{r.id}}"><button name="action" value="toggle_reply">Aktif/Nonaktif</button><button name="action" value="delete_reply" onclick="return confirm('Hapus template?')">Hapus</button></form></td></tr>{% endfor %}</table></div>''',replies=replies,tg=setting_value('cs_telegram'),wa=setting_value('cs_whatsapp'),welcome=setting_value('bot_welcome','👋 Selamat datang di SKBLAST Customer Service. Tulis pertanyaan Anda atau ketik LUPA PASSWORD.'),forgot=setting_value('bot_forgot','🔐 LUPA PASSWORD — SKBLAST. Kirim username SKBLAST Anda. Admin akan memverifikasi akun. Jangan kirim password atau OTP.'))
+
+
+@app.route('/tarif-pesan',methods=['GET','POST'])
+@login_required
+def member_tariff():
+    if session.get('role')!='worker':abort(403)
+    uid=int(session['uid'])
+    sessions=worker_sessions(uid)
+    owner=query('SELECT consent FROM senders WHERE user_id=?',(uid,),True)
+    allowed=bool(owner and owner['consent'])
+    ready_sessions=[]
+    if allowed:
+        for item in sessions:
+            st=gateway('GET',f"/session/{item['id']}",allow_error=True)
+            if isinstance(st,dict) and st.get('status')=='ready':
+                ready_sessions.append({'id':item['id'],'label':item['label'],'phone':item.get('phone','')})
+    tariffs=query('''SELECT t.id,t.name,t.fee,COUNT(c.id) AS available
+        FROM tariffs t LEFT JOIN contacts c ON c.tariff_id=t.id AND c.opted_in=1 AND c.opted_out=0
+        WHERE t.active=1 GROUP BY t.id,t.name,t.fee ORDER BY t.fee,t.id''')
+    active=query("SELECT id,title,message FROM campaigns WHERE status='active' ORDER BY id DESC LIMIT 1",one=True)
+    selected_sender=0;selected_tariff=0;quantity=0;delay=30;estimate=0;duration=0;available=0;error=''
+    if request.method=='POST':
+        verify_csrf()
+        try:
+            selected_sender=int(request.form.get('sender_id','0'))
+            selected_tariff=int(request.form.get('tariff_id','0'))
+            quantity=int(request.form.get('quantity','0'))
+            delay=int(request.form.get('delay','30'))
+            sender_item=next((x for x in ready_sessions if int(x['id'])==selected_sender),None)
+            tariff_item=next((x for x in tariffs if int(x['id'])==selected_tariff),None)
+            if not sender_item:raise ValueError('Pilih sender milik akun lu yang statusnya sudah ready.')
+            if not tariff_item:raise ValueError('Tarif tidak ditemukan atau sedang nonaktif.')
+            available=int(tariff_item['available'])
+            if quantity<1 or quantity>available:raise ValueError(f'Jumlah harus 1 sampai {available} kontak opt-in yang tersedia pada tarif ini.')
+            if delay<10 or delay>3600:raise ValueError('Jeda harus antara 10 sampai 3.600 detik.')
+            estimate=quantity*int(tariff_item['fee'])
+            duration=max(0,quantity-1)*delay
+            flash('Estimasi berhasil dihitung. Ini belum memulai pengiriman atau memotong saldo.')
+        except (ValueError,TypeError) as exc:error=str(exc)
+    return page('''<h2>Tarif Pesan</h2><p class="section-lead">Pilih sender yang sudah terhubung, kategori kontak, jumlah penerima, dan jeda untuk menghitung estimasi biaya.</p>
+    <div class="card"><h3>Pesan dari Superadmin</h3>{% if active %}<strong>{{active.title}}</strong><div class="message-preview" style="white-space:pre-wrap;padding:14px;border:1px solid var(--line,#444);border-radius:10px">{{active.message}}</div><small class="muted">Isi pesan dikunci oleh Superadmin.</small>{% else %}<p class="warn">Belum ada pesan aktif dari Superadmin.</p>{% endif %}</div>
+    <div class="card"><form method="post"><input type="hidden" name="csrf_token" value="{{csrf_token()}}"><label>Sender WhatsApp<select name="sender_id" required><option value="">Pilih sender siap pakai</option>{% for x in ready_sessions %}<option value="{{x.id}}" {% if selected_sender==x.id %}selected{% endif %}>{{x.label}} · {{x.phone or 'Nomor terhubung'}}</option>{% endfor %}</select></label>{% if not ready_sessions %}<p class="warn">Belum ada sender berstatus ready. Hubungkan WhatsApp terlebih dahulu di menu Sender Saya.</p>{% endif %}
+    <label>Tarif / Database Kontak<select name="tariff_id" required><option value="">Pilih tarif kontak</option>{% for t in tariffs %}<option value="{{t.id}}" {% if selected_tariff==t.id %}selected{% endif %}>{{t.name}} · Rp {{'{:,}'.format(t.fee).replace(',','.')}} / pesan · {{t.available}} kontak opt-in tersedia</option>{% endfor %}</select></label>
+    <label>Jumlah kontak<input name="quantity" type="number" min="1" max="10000" value="{{quantity or ''}}" placeholder="Contoh: 100" required></label>
+    <label>Jeda antar pesan (detik)<input name="delay" type="number" min="10" max="3600" value="{{delay}}" required></label>
+    <button {% if not ready_sessions or not active %}disabled{% endif %}>Hitung Estimasi Harga</button></form></div>
+    {% if error %}<div class="flash">{{error}}</div>{% endif %}
+    {% if estimate %}<div class="card"><h3>Estimasi Campaign</h3><div class="grid"><div><span class="muted">Jumlah kontak</span><h2>{{quantity}}</h2></div><div><span class="muted">Biaya per pesan</span><h2>Rp {{'{:,}'.format((estimate//quantity)).replace(',','.')}}</h2></div><div><span class="muted">Estimasi total</span><h2 class="gold-text">Rp {{'{:,}'.format(estimate).replace(',','.')}}</h2></div><div><span class="muted">Estimasi durasi</span><h2>{{duration//60}} menit {{duration%60}} detik</h2></div></div><p class="muted">Perkiraan waktu dihitung dari jeda antar pesan. Estimasi biaya bukan pemotongan saldo dan belum membuat campaign.</p></div>{% endif %}
+    <div class="card"><p class="muted">Kontak yang diproses harus sudah opt-in, belum opt-out, dan tersedia pada tarif yang dipilih. Pengiriman otomatis belum dimulai dari halaman estimasi ini.</p></div>''',ready_sessions=ready_sessions,tariffs=tariffs,active=active,selected_sender=selected_sender,selected_tariff=selected_tariff,quantity=quantity,delay=delay,estimate=estimate,duration=duration,error=error)
+
+@app.route('/sender/auto-blast-demo')
+@login_required
+def blast_simulator():
+    if session.get('role')!='worker':abort(403)
+    try:sid=int(request.args.get('session_id','0'))
+    except ValueError:abort(400)
+    if not owned_wa_session(int(session['uid']),sid):return redirect(url_for('sender'))
+    owner=query('SELECT consent FROM senders WHERE user_id=?',(session['uid'],),True)
+    active=query("SELECT id,title,message,created_at FROM campaigns WHERE status='active' ORDER BY id DESC LIMIT 1",one=True)
+    if not owner or not owner['consent']:
+        return page('<h2>Auto Blast</h2><div class="card"><p>Izin sender belum aktif. Hubungi admin.</p></div>')
+    return page('''<p><a href="{{url_for('sender')}}">← Kembali ke Sender Saya</a></p><h2>Auto Blast Center</h2><p class="section-lead">Pilih jumlah kontak dan jeda. Isi pesan ditentukan Superadmin dan tidak dapat diedit member.</p>
+    <div class="card"><h3>Sender aktif</h3><p>WhatsApp Session: <strong>{{sid}}</strong> · <span class="ok">Izin aktif</span></p></div>
+    <div class="card"><h3>Pesan dari Superadmin</h3>{% if active %}<strong>{{active.title}}</strong><div class="message-preview" style="white-space:pre-wrap;padding:14px;border:1px solid var(--line,#444);border-radius:10px">{{active.message}}</div><small class="muted">Pesan dikunci oleh Superadmin.</small>{% else %}<p class="warn">Belum ada pesan campaign aktif. Superadmin harus mengaktifkan pesan terlebih dahulu.</p>{% endif %}</div>
+    <div class="card"><h3>Pengaturan pengiriman</h3><label>Jumlah kontak<input id="blast-target" type="number" min="1" max="1000" value="50"></label><label>Jeda antar pesan (detik)<input id="blast-delay" type="number" min="10" max="3600" value="60"></label><p class="muted">Hanya kontak yang sudah memberikan persetujuan. Batas awal 1.000 kontak per campaign.</p><button id="blast-send" type="button" {% if not active %}disabled{% endif %}>SEND</button> <button id="blast-pause" type="button" disabled>PAUSE</button> <button id="blast-stop" type="button" disabled>STOP</button></div>
+    <div class="card"><h3>Progres campaign</h3><p id="blast-state">Siap · Belum ada pengiriman.</p><progress id="blast-progress" max="100" value="0" style="width:100%"></progress><p id="blast-count">0 / 0 diproses</p><p class="muted">Tampilan ini menyiapkan pengaturan dan kontrol campaign. Pengiriman otomatis nyata belum diaktifkan pada build ini karena alokasi kontak per member dan antrean persisten belum tersedia.</p></div>
+    <script>
+    (()=>{const $=id=>document.getElementById(id);let timer=null,paused=false,stopped=false,done=0,target=0;function clear(){if(timer){clearTimeout(timer);timer=null}}function draw(){$('blast-progress').max=target||1;$('blast-progress').value=done;$('blast-count').textContent=done+' / '+target+' diproses';$('blast-pause').disabled=stopped||done>=target;$('blast-stop').disabled=stopped||done>=target;$('blast-pause').textContent=paused?'RESUME':'PAUSE'}$('blast-send').onclick=()=>{target=Number($('blast-target').value);const delay=Number($('blast-delay').value);if(!Number.isInteger(target)||target<1||target>1000||!Number.isInteger(delay)||delay<10||delay>3600){alert('Jumlah 1–1000 dan jeda minimal 10 detik.');return}done=0;paused=false;stopped=false;$('blast-state').textContent='Preview konfigurasi siap. Pengiriman live belum aktif.';draw();};$('blast-pause').onclick=()=>{paused=!paused;$('blast-state').textContent=paused?'Campaign dijeda.':'Campaign siap dilanjutkan.';draw()};$('blast-stop').onclick=()=>{stopped=true;clear();$('blast-state').textContent='Campaign dihentikan.';draw()};draw()})();
+    </script>''',sid=sid,active=active)
+
+
+init()
+if __name__=='__main__':app.run(debug=False,port=int(os.environ.get('PORT',5000)))
