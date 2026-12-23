@@ -1,0 +1,17 @@
+{
+  "name": "wa-consent-gateway",
+  "version": "1.0.2",
+  "private": true,
+  "scripts": {
+    "start": "node waxum-adapter.js"
+  },
+  "dependencies": {
+    "express": "^4.21.2",
+    "qrcode": "^1.5.4",
+    "@supabase/supabase-js": "^2.57.4",
+    "extract-zip": "^2.0.1"
+  },
+  "engines": {
+    "node": "22.x"
+  }
+}
