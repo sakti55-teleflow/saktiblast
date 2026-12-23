@@ -66,6 +66,7 @@ def init():
             c.execute('ALTER TABLE users ADD COLUMN IF NOT EXISTS telegram_username TEXT')
             c.execute('ALTER TABLE users ADD COLUMN IF NOT EXISTS must_change_password INTEGER NOT NULL DEFAULT 0')
             c.execute('ALTER TABLE contacts ADD COLUMN IF NOT EXISTS tariff_id INTEGER')
+            c.execute('ALTER TABLE tariffs ADD COLUMN IF NOT EXISTS campaign_id INTEGER REFERENCES campaigns(id) ON DELETE SET NULL')
             c.execute('ALTER TABLE senders ADD COLUMN IF NOT EXISTS deleted_at TEXT')
         else:
             cols=[row[1] for row in c.execute('PRAGMA table_info(users)').fetchall()]
@@ -79,6 +80,8 @@ def init():
             if 'deleted_at' not in sender_cols:c.execute('ALTER TABLE senders ADD COLUMN deleted_at TEXT')
             contact_cols=[row[1] for row in c.execute('PRAGMA table_info(contacts)').fetchall()]
             if 'tariff_id' not in contact_cols:c.execute('ALTER TABLE contacts ADD COLUMN tariff_id INTEGER')
+            tariff_cols=[row[1] for row in c.execute('PRAGMA table_info(tariffs)').fetchall()]
+            if 'campaign_id' not in tariff_cols:c.execute('ALTER TABLE tariffs ADD COLUMN campaign_id INTEGER REFERENCES campaigns(id) ON DELETE SET NULL')
         c.commit()
     if not query('SELECT id FROM tariffs LIMIT 1',one=True):
         old=query('SELECT value FROM settings WHERE key=?',('message_fee',),True)
@@ -474,7 +477,7 @@ def sender():
 <div id="wa-tools-{{item.id}}" hidden style="margin-top:16px">
   <h4>Pengaturan untuk {{item.label}}</h4>
   <p class="muted">WhatsApp sudah terhubung. Setiap sesi memiliki pengaturan tersendiri.</p>
-  <a class="wd-action" href="{{url_for('blast_simulator',session_id=item.id)}}">Buka Simulasi Auto Blast Sesi Ini</a>
+  {% if selected_tariff %}<a class="wd-action" href="{{url_for('blast_simulator',session_id=item.id,tariff_id=selected_tariff.id)}}">Buka Simulasi Auto Blast Sesi Ini</a>{% else %}<p>Pilih tarif untuk membuka simulasi perangkat ini.</p>{% endif %}
   <p class="muted">Simulasi tidak mengirim pesan sungguhan atau mengubah saldo.</p>
 </div>
 {% endif %}
@@ -581,25 +584,26 @@ def contacts():
 @admin_only
 def campaigns():
     if request.method=='POST':
+        verify_csrf()
         action=request.form.get('action','save')
         title=request.form.get('title','').strip()[:120];msg=request.form.get('message','').strip()[:2000]
-        if action=='save' and title and msg:
-            query('INSERT INTO campaigns (title,message,created_by,created_at,status) VALUES (?,?,?,?,?)',(title,msg,session['uid'],now(),'draft'))
-            audit('campaign_draft',title);flash('Pesan campaign disimpan sebagai draft.')
-        elif action=='publish':
+        if action=='save':
+            if not title or not msg:flash('Nama dan isi kampanye wajib diisi.')
+            else:
+                query('INSERT INTO campaigns (title,message,created_by,created_at,status) VALUES (?,?,?,?,?)',(title,msg,session['uid'],now(),'draft'))
+                audit('campaign_draft',title);flash('Kampanye disimpan sebagai draft.')
+        elif action in ('publish','pause'):
             try:cid=int(request.form.get('campaign_id','0'))
-            except ValueError:cid=0
+            except ValueError:abort(400)
             item=query('SELECT id,title FROM campaigns WHERE id=?',(cid,),True)
-            if item:
-                query("UPDATE campaigns SET status='paused' WHERE status='active'")
-                query("UPDATE campaigns SET status='active' WHERE id=?",(cid,))
-                audit('campaign_publish',item['title']);flash('Pesan campaign aktif untuk seluruh member.')
-        elif action=='pause':
-            query("UPDATE campaigns SET status='paused' WHERE status='active'")
-            audit('campaign_pause');flash('Campaign dijeda untuk member.')
-    items=query('SELECT * FROM campaigns ORDER BY id DESC LIMIT 100')
-    active=query("SELECT * FROM campaigns WHERE status='active' ORDER BY id DESC LIMIT 1",one=True)
-    return page('''<h2>Campaign Center</h2><div class="card"><p class="muted">Superadmin menentukan satu pesan aktif. Member hanya melihat dan menggunakan pesan aktif ini; mereka tidak dapat mengubah kata-katanya.</p><form method="post"><input type="hidden" name="csrf_token" value="{{csrf_token()}}"><label>Nama Kampanye<input name="title" required maxlength="120"></label><label>Isi Pesan<textarea name="message" rows="5" maxlength="2000" required></textarea></label><button name="action" value="save">Simpan Draft</button></form></div><div class="card"><h3>Pesan aktif untuk member</h3>{% if active %}<strong>{{active.title}}</strong><p style="white-space:pre-wrap">{{active.message}}</p><form method="post"><input type="hidden" name="csrf_token" value="{{csrf_token()}}"><button name="action" value="pause">Jeda / Nonaktifkan Pesan</button></form>{% else %}<p>Belum ada pesan campaign aktif.</p>{% endif %}</div><div class="card"><h3>Daftar Campaign</h3><table><tr><th>Judul</th><th>Status</th><th>Waktu</th><th>Aksi</th></tr>{% for c in items %}<tr><td>{{c.title}}</td><td>{{c.status}}</td><td>{{c.created_at}}</td><td>{% if c.status!='active' %}<form method="post"><input type="hidden" name="csrf_token" value="{{csrf_token()}}"><input type="hidden" name="campaign_id" value="{{c.id}}"><button name="action" value="publish">Aktifkan</button></form>{% else %}<span>Aktif</span>{% endif %}</td></tr>{% endfor %}</table></div>''',items=items,active=active)
+            if not item:abort(404)
+            status='active' if action=='publish' else 'paused'
+            query('UPDATE campaigns SET status=? WHERE id=?',(status,cid))
+            audit('campaign_'+action,item['title']);flash('Kampanye diaktifkan.' if action=='publish' else 'Kampanye dijeda.')
+        return redirect(url_for('campaigns'))
+    items=query('SELECT c.*,(SELECT COUNT(*) FROM tariffs t WHERE t.campaign_id=c.id) AS tariff_count FROM campaigns c ORDER BY c.id DESC LIMIT 100')
+    active_count=query("SELECT COUNT(*) AS n FROM campaigns WHERE status='active'",one=True)['n']
+    return page('''<h2>Campaign Center</h2><p class="section-lead">Hanya Superadmin yang mengelola kampanye. Aktifkan beberapa kampanye secara independen dan pilih satu kampanye per tarif.</p><div class="card"><h3>Buat Kampanye</h3><form method="post"><input type="hidden" name="csrf_token" value="{{csrf_token()}}"><label>Nama Kampanye<input name="title" required maxlength="120"></label><label>Isi Pesan<textarea name="message" rows="5" maxlength="2000" required></textarea></label><button name="action" value="save">Simpan Draft</button></form></div><div class="card"><h3>Kampanye Aktif: {{active_count}}</h3><p>Atur kampanye untuk setiap tarif melalui <a href="{{url_for('tariff')}}">Tarif Pesan & Kontak</a>.</p><table><tr><th>Kampanye</th><th>Status</th><th>Tarif terkait</th><th>Aksi</th></tr>{% for c in items %}<tr><td><strong>{{c.title}}</strong><details><summary>Lihat isi pesan</summary><p style="white-space:pre-wrap;overflow-wrap:anywhere">{{c.message}}</p></details></td><td>{{'Aktif' if c.status=='active' else ('Dijeda' if c.status=='paused' else 'Draft')}}</td><td>{{c.tariff_count}}</td><td><form method="post"><input type="hidden" name="csrf_token" value="{{csrf_token()}}"><input type="hidden" name="campaign_id" value="{{c.id}}">{% if c.status=='active' %}<button name="action" value="pause">Jeda</button>{% else %}<button name="action" value="publish">Aktifkan</button>{% endif %}</form></td></tr>{% else %}<tr><td colspan="4">Belum ada kampanye.</td></tr>{% endfor %}</table></div>''',items=items,active_count=active_count)
 @app.route('/audit')
 @admin_only
 def audit_view():
@@ -833,6 +837,16 @@ def tariff():
                     tid=int(request.form.get('tariff_id','0'))
                     query('UPDATE tariffs SET name=?,fee=? WHERE id=?',(name,fee,tid))
                 audit('tariff_saved',name);flash('Tarif berhasil disimpan.')
+            elif action=='assign_campaign':
+                verify_csrf()
+                tid=int(request.form.get('tariff_id','0'))
+                if 'campaign_id' not in request.form:raise ValueError('Pilih kampanye aktif atau opsi Tidak ada.')
+                raw_id=request.form.get('campaign_id','').strip()
+                if not query('SELECT id FROM tariffs WHERE id=?',(tid,),True):raise ValueError('Tarif tidak ditemukan.')
+                cid=int(raw_id) if raw_id else None
+                if cid is not None and not query("SELECT id FROM campaigns WHERE id=? AND status='active'",(cid,),True):raise ValueError('Pilih kampanye yang aktif.')
+                query('UPDATE tariffs SET campaign_id=? WHERE id=?',(cid,tid))
+                audit('tariff_campaign_assigned',f'tariff={tid},campaign={cid}');flash('Pilihan kampanye tarif disimpan.')
             elif action=='delete_tariff':
                 tid=int(request.form.get('tariff_id','0'))
                 used=query('SELECT COUNT(*) AS n FROM contacts WHERE tariff_id=?',(tid,),True)['n']
@@ -886,12 +900,13 @@ def tariff():
                 query('UPDATE contacts SET opted_out=1 WHERE id=?',(cid,));audit('contact_optout',str(cid));flash('Kontak di-opt-out.')
         except (ValueError,TypeError,UnicodeDecodeError) as e:flash('Gagal: '+str(e))
         return redirect(url_for('tariff'))
-    tariffs=query('SELECT t.*,COUNT(c.id) AS contact_count FROM tariffs t LEFT JOIN contacts c ON c.tariff_id=t.id AND c.opted_out=0 GROUP BY t.id,t.name,t.fee,t.active ORDER BY t.id')
+    tariffs=query('SELECT t.*,cmp.title AS campaign_title,cmp.status AS campaign_status,COUNT(c.id) AS contact_count FROM tariffs t LEFT JOIN contacts c ON c.tariff_id=t.id AND c.opted_out=0 LEFT JOIN campaigns cmp ON cmp.id=t.campaign_id GROUP BY t.id,t.name,t.fee,t.active,t.campaign_id,cmp.title,cmp.status ORDER BY t.id')
+    campaign_choices=query("SELECT id,title FROM campaigns WHERE status='active' ORDER BY id DESC")
     contacts=query('SELECT c.*,t.name AS tariff_name FROM contacts c LEFT JOIN tariffs t ON t.id=c.tariff_id ORDER BY c.id DESC LIMIT 300')
     return page('''<h2>💎 Tarif Pesan & Kontak</h2><p class="section-lead">Setiap kontak berada di satu kategori tarif. Penghasilan mengikuti tarif yang dipilih dan baru dikreditkan setelah ACK_SERVER.</p>
     <div class="card"><h3>➕ Tambah Tarif Baru</h3><form method="post"><input type="hidden" name="action" value="add_tariff"><label>Nama Tarif<input name="name" placeholder="Contoh: Tarif Rp700" required></label><label>Upah per pesan (Rp)<input name="fee" type="number" min="0" max="1000000" value="700" required></label><button>Tambah Tarif</button></form></div>
-    <div class="grid">{% for t in tariffs %}<div class="card tariff-card"><h3>✦ {{t.name}}</h3><h1 class="gold-text">Rp {{'{:,}'.format(t.fee).replace(',','.')}}</h1><p>{{t.contact_count}} kontak aktif</p><details><summary>✏️ Edit Tarif</summary><form method="post"><input type="hidden" name="action" value="edit_tariff"><input type="hidden" name="tariff_id" value="{{t.id}}"><label>Nama<input name="name" value="{{t.name}}" required></label><label>Tarif (Rp)<input name="fee" type="number" min="0" max="1000000" value="{{t.fee}}" required></label><button>Simpan</button></form></details><details><summary>📦 Alokasi Database</summary><form method="post" action="{{url_for('database_pusat')}}"><input type="hidden" name="action" value="allocate"><input type="hidden" name="tariff_id" value="{{t.id}}"><label>Ambil jumlah kontak dari stok pusat<input name="count" type="number" min="1" step="1" required></label><button>Alokasikan</button></form><p><a href="{{url_for('database_pusat')}}">Buka Import Contact →</a></p></details><form method="post" onsubmit="return confirm('Hapus tarif ini?')"><input type="hidden" name="action" value="delete_tariff"><input type="hidden" name="tariff_id" value="{{t.id}}"><button class="danger-button">Hapus Tarif</button></form></div>{% endfor %}</div>
-    <div class="card"><h3>Daftar Kontak per Tarif</h3><table><tr><th>Nama</th><th>Nomor</th><th>Tarif</th><th>Persetujuan</th><th>Aksi</th></tr>{% for c in contacts %}<tr><td>{{c.name}}</td><td>{{c.phone}}</td><td>{{c.tariff_name or 'Belum dikategorikan'}}</td><td>{{'Opt-out' if c.opted_out else 'Opt-in'}}</td><td>{% if not c.opted_out %}<form method="post"><input type="hidden" name="action" value="optout"><input type="hidden" name="contact_id" value="{{c.id}}"><button>Opt-out</button></form>{% endif %}</td></tr>{% endfor %}</table></div>''',tariffs=tariffs,contacts=contacts)
+    <div class="grid">{% for t in tariffs %}<div class="card tariff-card"><h3>✦ {{t.name}}</h3><h1 class="gold-text">Rp {{'{:,}'.format(t.fee).replace(',','.')}}</h1><p>{{t.contact_count}} kontak aktif</p><div class="campaign-assignment"><p><strong>Kampanye:</strong> {{t.campaign_title or 'Belum ditentukan'}}{% if t.campaign_status and t.campaign_status!='active' %} <span class="warn">(tidak aktif)</span>{% endif %}</p><form method="post"><input type="hidden" name="csrf_token" value="{{csrf_token()}}"><input type="hidden" name="action" value="assign_campaign"><input type="hidden" name="tariff_id" value="{{t.id}}"><label>Pilih 1 kampanye aktif<select name="campaign_id"><option value="">— Tidak ada —</option>{% for cm in campaign_choices %}<option value="{{cm.id}}" {% if t.campaign_id==cm.id %}selected{% endif %}>{{cm.title}}</option>{% endfor %}{% if t.campaign_id and t.campaign_status!='active' %}<option value="{{t.campaign_id}}" selected disabled>{{t.campaign_title}} (tidak aktif)</option>{% endif %}</select></label><button>Simpan Kampanye</button></form></div><details><summary>✏️ Edit Tarif</summary><form method="post"><input type="hidden" name="action" value="edit_tariff"><input type="hidden" name="tariff_id" value="{{t.id}}"><label>Nama<input name="name" value="{{t.name}}" required></label><label>Tarif (Rp)<input name="fee" type="number" min="0" max="1000000" value="{{t.fee}}" required></label><button>Simpan</button></form></details><details><summary>📦 Alokasi Database</summary><form method="post" action="{{url_for('database_pusat')}}"><input type="hidden" name="action" value="allocate"><input type="hidden" name="tariff_id" value="{{t.id}}"><label>Ambil jumlah kontak dari stok pusat<input name="count" type="number" min="1" step="1" required></label><button>Alokasikan</button></form><p><a href="{{url_for('database_pusat')}}">Buka Import Contact →</a></p></details><form method="post" onsubmit="return confirm('Hapus tarif ini?')"><input type="hidden" name="action" value="delete_tariff"><input type="hidden" name="tariff_id" value="{{t.id}}"><button class="danger-button">Hapus Tarif</button></form></div>{% endfor %}</div>
+    <div class="card"><h3>Daftar Kontak per Tarif</h3><table><tr><th>Nama</th><th>Nomor</th><th>Tarif</th><th>Persetujuan</th><th>Aksi</th></tr>{% for c in contacts %}<tr><td>{{c.name}}</td><td>{{c.phone}}</td><td>{{c.tariff_name or 'Belum dikategorikan'}}</td><td>{{'Opt-out' if c.opted_out else 'Opt-in'}}</td><td>{% if not c.opted_out %}<form method="post"><input type="hidden" name="action" value="optout"><input type="hidden" name="contact_id" value="{{c.id}}"><button>Opt-out</button></form>{% endif %}</td></tr>{% endfor %}</table></div>''',tariffs=tariffs,contacts=contacts,campaign_choices=campaign_choices)
 
 @app.route('/deliveries',methods=['GET','POST'])
 @admin_only
@@ -1254,7 +1269,7 @@ def member_tariff():
     tariffs=query('''SELECT t.id,t.name,t.fee,COUNT(c.id) AS available
         FROM tariffs t LEFT JOIN contacts c ON c.tariff_id=t.id AND c.opted_in=1 AND c.opted_out=0
         WHERE t.active=1 GROUP BY t.id,t.name,t.fee ORDER BY t.fee,t.id''')
-    active=query("SELECT id,title,message FROM campaigns WHERE status='active' ORDER BY id DESC LIMIT 1",one=True)
+    active=None
     selected_sender=0;selected_tariff=0;quantity=0;delay=30;estimate=0;duration=0;available=0;error=''
     if request.method=='POST':
         verify_csrf()
@@ -1267,6 +1282,8 @@ def member_tariff():
             tariff_item=next((x for x in tariffs if int(x['id'])==selected_tariff),None)
             if not sender_item:raise ValueError('Pilih sender milik akun lu yang statusnya sudah ready.')
             if not tariff_item:raise ValueError('Tarif tidak ditemukan atau sedang nonaktif.')
+            active=query("SELECT cmp.message FROM tariffs t JOIN campaigns cmp ON cmp.id=t.campaign_id WHERE t.id=? AND t.active=1 AND cmp.status='active'",(selected_tariff,),True)
+            if not active:raise ValueError('Tarif ini belum siap. Hubungi Superadmin.')
             available=int(tariff_item['available'])
             if quantity<1 or quantity>available:raise ValueError(f'Jumlah harus 1 sampai {available} kontak opt-in yang tersedia pada tarif ini.')
             if delay<10 or delay>3600:raise ValueError('Jeda harus antara 10 sampai 3.600 detik.')
@@ -1275,30 +1292,30 @@ def member_tariff():
             flash('Estimasi berhasil dihitung. Ini belum memulai pengiriman atau memotong saldo.')
         except (ValueError,TypeError) as exc:error=str(exc)
     return page('''<h2>Tarif Pesan</h2><p class="section-lead">Pilih sender yang sudah terhubung, kategori kontak, jumlah penerima, dan jeda untuk menghitung estimasi biaya.</p>
-    <div class="card"><h3>Pesan dari Superadmin</h3>{% if active %}<strong>{{active.title}}</strong><div class="message-preview" style="white-space:pre-wrap;padding:14px;border:1px solid var(--line,#444);border-radius:10px">{{active.message}}</div><small class="muted">Isi pesan dikunci oleh Superadmin.</small>{% else %}<p class="warn">Belum ada pesan aktif dari Superadmin.</p>{% endif %}</div>
+    <div class="card"><p>Pilih tarif untuk meninjau estimasi dan isi pesan yang akan digunakan. Pengaturan kampanye hanya tersedia untuk Superadmin.</p></div>
     <div class="card"><form method="post"><input type="hidden" name="csrf_token" value="{{csrf_token()}}"><label>Sender WhatsApp<select name="sender_id" required><option value="">Pilih sender siap pakai</option>{% for x in ready_sessions %}<option value="{{x.id}}" {% if selected_sender==x.id %}selected{% endif %}>{{x.label}} · {{x.phone or 'Nomor terhubung'}}</option>{% endfor %}</select></label>{% if not ready_sessions %}<p class="warn">Belum ada sender berstatus ready. Hubungkan WhatsApp terlebih dahulu di menu Sender Saya.</p>{% endif %}
     <label>Tarif / Database Kontak<select name="tariff_id" required><option value="">Pilih tarif kontak</option>{% for t in tariffs %}<option value="{{t.id}}" {% if selected_tariff==t.id %}selected{% endif %}>{{t.name}} · Rp {{'{:,}'.format(t.fee).replace(',','.')}} / pesan · {{t.available}} kontak opt-in tersedia</option>{% endfor %}</select></label>
     <label>Jumlah kontak<input name="quantity" type="number" min="1" max="10000" value="{{quantity or ''}}" placeholder="Contoh: 100" required></label>
     <label>Jeda antar pesan (detik)<input name="delay" type="number" min="10" max="3600" value="{{delay}}" required></label>
-    <button {% if not ready_sessions or not active %}disabled{% endif %}>Hitung Estimasi Harga</button></form></div>
+    <button {% if not ready_sessions or not tariffs %}disabled{% endif %}>Hitung Estimasi Harga</button></form></div>
     {% if error %}<div class="flash">{{error}}</div>{% endif %}
-    {% if estimate %}<div class="card"><h3>Estimasi Campaign</h3><div class="grid"><div><span class="muted">Jumlah kontak</span><h2>{{quantity}}</h2></div><div><span class="muted">Biaya per pesan</span><h2>Rp {{'{:,}'.format((estimate//quantity)).replace(',','.')}}</h2></div><div><span class="muted">Estimasi total</span><h2 class="gold-text">Rp {{'{:,}'.format(estimate).replace(',','.')}}</h2></div><div><span class="muted">Estimasi durasi</span><h2>{{duration//60}} menit {{duration%60}} detik</h2></div></div><p class="muted">Perkiraan waktu dihitung dari jeda antar pesan. Estimasi biaya bukan pemotongan saldo dan belum membuat campaign.</p></div>{% endif %}
+    {% if estimate and active %}<div class="card"><h3>Tinjau isi pesan sebelum persetujuan</h3><div class="message-preview" style="white-space:pre-wrap;padding:14px;border:1px solid var(--line,#444);border-radius:10px">{{active.message}}</div><p class="muted">Ini hanya preview. Tidak ada pengiriman otomatis atau pemotongan saldo.</p></div><div class="card"><h3>Estimasi Pengiriman</h3><div class="grid"><div><span class="muted">Jumlah kontak</span><h2>{{quantity}}</h2></div><div><span class="muted">Biaya per pesan</span><h2>Rp {{'{:,}'.format((estimate//quantity)).replace(',','.')}}</h2></div><div><span class="muted">Estimasi total</span><h2 class="gold-text">Rp {{'{:,}'.format(estimate).replace(',','.')}}</h2></div><div><span class="muted">Estimasi durasi</span><h2>{{duration//60}} menit {{duration%60}} detik</h2></div></div><p class="muted">Perkiraan waktu dihitung dari jeda antar pesan. Estimasi biaya bukan pemotongan saldo dan belum membuat campaign.</p></div>{% endif %}
     <div class="card"><p class="muted">Kontak yang diproses harus sudah opt-in, belum opt-out, dan tersedia pada tarif yang dipilih. Pengiriman otomatis belum dimulai dari halaman estimasi ini.</p></div>''',ready_sessions=ready_sessions,tariffs=tariffs,active=active,selected_sender=selected_sender,selected_tariff=selected_tariff,quantity=quantity,delay=delay,estimate=estimate,duration=duration,error=error)
 
 @app.route('/sender/auto-blast-demo')
 @login_required
 def blast_simulator():
     if session.get('role')!='worker':abort(403)
-    try:sid=int(request.args.get('session_id','0'))
+    try:sid=int(request.args.get('session_id','0'));tid=int(request.args.get('tariff_id','0'))
     except ValueError:abort(400)
     if not owned_wa_session(int(session['uid']),sid):return redirect(url_for('sender'))
     owner=query('SELECT consent FROM senders WHERE user_id=?',(session['uid'],),True)
-    active=query("SELECT id,title,message,created_at FROM campaigns WHERE status='active' ORDER BY id DESC LIMIT 1",one=True)
+    active=query("SELECT cmp.message FROM tariffs t JOIN campaigns cmp ON cmp.id=t.campaign_id WHERE t.id=? AND t.active=1 AND cmp.status='active'",(tid,),True)
     if not owner or not owner['consent']:
         return page('<h2>Auto Blast</h2><div class="card"><p>Izin sender belum aktif. Hubungi admin.</p></div>')
     return page('''<p><a href="{{url_for('sender')}}">← Kembali ke Sender Saya</a></p><h2>Auto Blast Center</h2><p class="section-lead">Pilih jumlah kontak dan jeda. Isi pesan ditentukan Superadmin dan tidak dapat diedit member.</p>
     <div class="card"><h3>Sender aktif</h3><p>WhatsApp Session: <strong>{{sid}}</strong> · <span class="ok">Izin aktif</span></p></div>
-    <div class="card"><h3>Pesan dari Superadmin</h3>{% if active %}<strong>{{active.title}}</strong><div class="message-preview" style="white-space:pre-wrap;padding:14px;border:1px solid var(--line,#444);border-radius:10px">{{active.message}}</div><small class="muted">Pesan dikunci oleh Superadmin.</small>{% else %}<p class="warn">Belum ada pesan campaign aktif. Superadmin harus mengaktifkan pesan terlebih dahulu.</p>{% endif %}</div>
+    <div class="card"><h3>Tinjau isi pesan</h3>{% if active %}<div class="message-preview" style="white-space:pre-wrap;padding:14px;border:1px solid var(--line,#444);border-radius:10px">{{active.message}}</div><small class="muted">Tinjau pesan yang berkaitan dengan tarif ini. Simulasi tidak mengirim pesan.</small>{% else %}<p class="warn">Tarif belum siap. Pilih tarif yang sesuai atau hubungi Superadmin.</p>{% endif %}</div>
     <div class="card"><h3>Pengaturan pengiriman</h3><label>Jumlah kontak<input id="blast-target" type="number" min="1" max="1000" value="50"></label><label>Jeda antar pesan (detik)<input id="blast-delay" type="number" min="10" max="3600" value="60"></label><p class="muted">Hanya kontak yang sudah memberikan persetujuan. Batas awal 1.000 kontak per campaign.</p><button id="blast-send" type="button" {% if not active %}disabled{% endif %}>SEND</button> <button id="blast-pause" type="button" disabled>PAUSE</button> <button id="blast-stop" type="button" disabled>STOP</button></div>
     <div class="card"><h3>Progres campaign</h3><p id="blast-state">Siap · Belum ada pengiriman.</p><progress id="blast-progress" max="100" value="0" style="width:100%"></progress><p id="blast-count">0 / 0 diproses</p><p class="muted">Tampilan ini menyiapkan pengaturan dan kontrol campaign. Pengiriman otomatis nyata belum diaktifkan pada build ini karena alokasi kontak per member dan antrean persisten belum tersedia.</p></div>
     <script>
