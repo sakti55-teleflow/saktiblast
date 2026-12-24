@@ -1,0 +1,22 @@
+services:
+  - type: web
+    name: wa-sender-management
+    runtime: python
+    plan: starter
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn app:app --bind 0.0.0.0:$PORT --workers 2
+    envVars:
+      - key: SECRET_KEY
+        generateValue: true
+      - key: ADMIN_USERNAME
+        value: admin
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: REFERRAL_CODE
+        sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: WA_GATEWAY_URL
+        sync: false
+      - key: WA_GATEWAY_SECRET
+        sync: false
