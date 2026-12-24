@@ -400,7 +400,7 @@ def sender():
             else:
                 # Globally unique across legacy user IDs and all session IDs.
                 for _ in range(12):
-                    sid=secrets.randbelow(8_000_000_000)+1_000_000_000
+                    sid=secrets.randbelow(1_000_000_000)+1_000_000_000
                     if not query('SELECT id FROM wa_sessions WHERE id=?',(sid,),True) and not query('SELECT id FROM users WHERE id=?',(sid,),True):break
                 else:abort(503)
                 query('INSERT INTO wa_sessions (id,user_id,label,phone,created_at) VALUES (?,?,?,?,?)',(sid,uid,label,phone or None,now()))
