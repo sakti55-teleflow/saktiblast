@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-FROM fdciabdul/waxum:latest AS upstream
+FROM fdciabdul/waxum:latest@sha256:185e82f1df3c85c58d6b58ec962fe6fa5051fb0de748992e69b4e8456655f8bc AS upstream
 FROM python:3.13-slim-trixie
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libssl3t64 libsqlite3-0 libgcc-s1 libstdc++6 && rm -rf /var/lib/apt/lists/*
 COPY --from=upstream /app/waxum /usr/local/bin/waxum
@@ -90,6 +90,7 @@ def connect():
     return redirect('/',303)
 
 if __name__=='__main__':
+    os.makedirs('/tmp/waxum-pilot/sessions', exist_ok=True)
     # Generate internal credentials per process; do not share them or reuse production credentials.
     env={'PATH':os.environ.get('PATH','/usr/bin:/bin'),'HOME':'/tmp/waxum-pilot','PORT':'3451','SUPERADMIN_TOKEN':TOKEN,'JWT_SECRET':secrets.token_hex(48),'WHATSAPP_STORAGE_PATH':'/tmp/waxum-pilot/sessions','RUST_LOG':'error'}
     child=subprocess.Popen(['/usr/local/bin/waxum'],cwd='/tmp/waxum-pilot',env=env)
