@@ -30,8 +30,9 @@ KEY = hashlib.sha256(AAD + BACKUP_KEY.encode()).digest() if len(BACKUP_KEY)>=32 
 LOCK = threading.Lock()
 ACTIVE = {'connected','logged_in','authenticated'}
 STORAGE_CACHE = (0,False)
+SELF_TEST_ATTEMPTED = False
 
-ALLOWED = {('GET','/health'), ('GET', SESSION+'/status'), ('GET', SESSION+'/qr'), ('POST','/api/v1/sessions'), ('POST', SESSION+'/connect'), ('POST', SESSION+'/disconnect')}
+ALLOWED = {('GET','/health'), ('GET', SESSION+'/status'), ('GET', SESSION), ('GET', SESSION+'/qr'), ('POST','/api/v1/sessions'), ('POST', SESSION+'/connect'), ('POST', SESSION+'/disconnect'), ('POST', SESSION+'/messages/text')}
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
@@ -116,7 +117,7 @@ def security(resp):
 @app.before_request
 def require_operator():
     if request.path == '/health' and request.method == 'GET': return
-    if request.path not in ('/', '/connect', '/save-backup', '/restore-backup'): abort(404)
+    if request.path not in ('/', '/connect', '/save-backup', '/restore-backup', '/send-test'): abort(404)
     auth = request.authorization
     if len(PASSWORD)<24 or auth is None or auth.type!='basic' or auth.username!='admin' or not hmac.compare_digest((auth.password or '').encode(), PASSWORD.encode()):
         return Response('Pilot operator access required.',401,{'WWW-Authenticate':'Basic realm="SKBLAST pilot"'})
@@ -124,7 +125,7 @@ def require_operator():
 @app.get('/health')
 def health():
     status,_ = call('GET','/health')
-    return {'ok':status==200,'mode':'isolated-qr-pilot','storage_ready':storage_ready()}, 200 if status==200 else 503
+    return {'ok':status==200,'mode':'isolated-qr-pilot','storage_ready':storage_ready(),'self_test_enabled':True}, 200 if status==200 else 503
 
 @app.get('/')
 def index():
@@ -133,7 +134,7 @@ def index():
     sc,_,sr=storage('HEAD')
     ready=sr and sc in (200,404)
     saved=ready and sc==200
-    messages={'saved':'Cadangan terenkripsi tersimpan. Pilih sambungkan bila koneksi terputus.','restored':'Cadangan telah dipulihkan; segarkan status untuk memeriksa koneksi.','failed':'Operasi gagal atau storage belum siap. Cadangan yang sudah tersimpan tidak dihapus.','invalid':'Cadangan tidak dapat divalidasi. Jangan gunakan kunci enkripsi yang berbeda.','busy':'Operasi lain sedang berlangsung.','use_restore':'Gunakan Pulihkan sesi setelah restart bila cadangan sudah ada.'}
+    messages={'saved':'Cadangan terenkripsi tersimpan. Pilih sambungkan bila koneksi terputus.','restored':'Cadangan telah dipulihkan; segarkan status untuk memeriksa koneksi.','failed':'Operasi gagal atau storage belum siap. Cadangan yang sudah tersimpan tidak dihapus.','invalid':'Cadangan tidak dapat divalidasi. Jangan gunakan kunci enkripsi yang berbeda.','busy':'Operasi lain sedang berlangsung.','use_restore':'Gunakan Pulihkan sesi setelah restart bila cadangan sudah ada.','test_ok':'Waxum menerima permintaan pesan uji. Periksa chat diri sendiri di WhatsApp.','test_not_ready':'Sesi akun uji belum terhubung atau identitas akun belum terverifikasi.','test_failed':'Permintaan uji gagal atau hasil belum pasti. Periksa chat diri sendiri; tidak ada pengiriman ulang otomatis.','test_done':'Uji sudah dicoba pada runtime ini.'}
     message=messages.get(request.args.get('result'),'')
     storage_label='Tersimpan' if saved else ('Siap (belum ada cadangan)' if ready else 'Belum siap')
     png = None
@@ -142,7 +143,7 @@ def index():
         codes = result.get('qr_codes',[])
         if status==200 and isinstance(codes,list) and codes and isinstance(codes[0],str) and len(codes[0])<2048:
             out=io.BytesIO(); qrcode.make(codes[0]).save(out,format='PNG'); png=base64.b64encode(out.getvalue()).decode()
-    return render_template_string('''<!doctype html><html lang="id"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SKBLAST · Waxum pilot</title><style>body{background:#151411;color:#f3e5b8;font:16px system-ui;margin:32px auto;max-width:560px;padding:20px}main{border:1px solid #a88a38;padding:24px;border-radius:12px}button,a{display:inline-block;background:#e4bc5c;color:#151411;padding:12px;border-radius:8px;text-decoration:none;border:0;font-weight:700}img{display:block;margin:20px auto;width:min(100%,320px);height:auto}label{display:block;margin:16px 0}small{color:#ddd}</style><main><h1>Waxum · Pengujian QR</h1><p>Terpisah dari SKBLAST produksi. Tidak ada pengiriman pesan atau impor kontak.</p><p>Status: <strong>{{state}}</strong></p>{% if png %}<img alt="QR perangkat uji" src="data:image/png;base64,{{png}}"><p>Scan sendiri dari menu Perangkat tertaut pada akun uji milik Anda.</p>{% endif %}<p>Cadangan Supabase: <strong>{{storage_label}}</strong></p>{% if message %}<p role="status">{{message}}</p>{% endif %}{% if ready and state in active %}<form method="post" action="/save-backup"><input type="hidden" name="csrf" value="{{csrf}}"><label><input type="checkbox" name="consent" value="yes" required> Saya pemilik akun uji dan menyetujui pencadangan terenkripsi. Koneksi dapat terputus sementara.</label><button>Simpan sesi ke Supabase</button></form>{% endif %}{% if ready and saved and state in ['not_started','disconnected'] %}<form method="post" action="/restore-backup"><input type="hidden" name="csrf" value="{{csrf}}"><label><input type="checkbox" name="consent" value="yes" required> Pulihkan sesi akun uji saya yang tersimpan.</label><button>Pulihkan sesi</button></form>{% endif %}{% if ready and (state=='disconnected' or (state=='not_started' and not saved)) %}<form method="post" action="/connect"><input type="hidden" name="csrf" value="{{csrf}}"><label><input type="checkbox" name="consent" value="yes" required> Saya pemilik akun uji dan ingin menautkannya.</label><button>Mulai pengujian QR</button></form>{% endif %}<p><a href="/">Segarkan status/QR</a></p><small>Cadangan hanya satu akun uji. Setelah scan, simpan sesi; setelah restart, pilih Pulihkan sesi. WhatsApp masih dapat mencabut sesi. Untuk mencabut akses, keluar dari perangkat uji di menu Perangkat tertaut.</small></main></html>''',state=state,png=png,csrf=CSRF,ready=ready,saved=saved,active=ACTIVE,message=message,storage_label=storage_label)
+    return render_template_string('''<!doctype html><html lang="id"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SKBLAST · Waxum pilot</title><style>body{background:#151411;color:#f3e5b8;font:16px system-ui;margin:32px auto;max-width:560px;padding:20px}main{border:1px solid #a88a38;padding:24px;border-radius:12px}button,a{display:inline-block;background:#e4bc5c;color:#151411;padding:12px;border-radius:8px;text-decoration:none;border:0;font-weight:700}img{display:block;margin:20px auto;width:min(100%,320px);height:auto}label{display:block;margin:16px 0}small{color:#ddd}</style><main><h1>Waxum · Pengujian QR</h1><p>Terpisah dari SKBLAST produksi. Uji hanya satu pesan tetap ke akun sendiri; tidak ada pengiriman kampanye atau impor kontak.</p><p>Status: <strong>{{state}}</strong></p>{% if png %}<img alt="QR perangkat uji" src="data:image/png;base64,{{png}}"><p>Scan sendiri dari menu Perangkat tertaut pada akun uji milik Anda.</p>{% endif %}<p>Cadangan Supabase: <strong>{{storage_label}}</strong></p>{% if message %}<p role="status">{{message}}</p>{% endif %}<div id="send-test"><h2>Uji pengiriman</h2>{% if state in active and not attempted %}<form method="post" action="/send-test"><input type="hidden" name="csrf" value="{{csrf}}"><label><input type="checkbox" name="consent" value="yes" required> Saya pemilik akun uji dan setuju mengirim satu pesan tes ke chat diri sendiri.</label><button>SEND UJI</button></form>{% elif attempted %}<p>Uji telah dicoba. Periksa chat diri sendiri.</p>{% else %}<p>Hubungkan akun uji sendiri sebelum SEND UJI.</p>{% endif %}</div>{% if ready and state in active %}<form method="post" action="/save-backup"><input type="hidden" name="csrf" value="{{csrf}}"><label><input type="checkbox" name="consent" value="yes" required> Saya pemilik akun uji dan menyetujui pencadangan terenkripsi. Koneksi dapat terputus sementara.</label><button>Simpan sesi ke Supabase</button></form>{% endif %}{% if ready and saved and state in ['not_started','disconnected'] %}<form method="post" action="/restore-backup"><input type="hidden" name="csrf" value="{{csrf}}"><label><input type="checkbox" name="consent" value="yes" required> Pulihkan sesi akun uji saya yang tersimpan.</label><button>Pulihkan sesi</button></form>{% endif %}{% if ready and (state=='disconnected' or (state=='not_started' and not saved)) %}<form method="post" action="/connect"><input type="hidden" name="csrf" value="{{csrf}}"><label><input type="checkbox" name="consent" value="yes" required> Saya pemilik akun uji dan ingin menautkannya.</label><button>Mulai pengujian QR</button></form>{% endif %}<p><a href="/">Segarkan status/QR</a></p><small>Cadangan hanya satu akun uji. Setelah scan, simpan sesi; setelah restart, pilih Pulihkan sesi. WhatsApp masih dapat mencabut sesi. Untuk mencabut akses, keluar dari perangkat uji di menu Perangkat tertaut.</small></main></html>''',state=state,png=png,csrf=CSRF,ready=ready,saved=saved,active=ACTIVE,message=message,storage_label=storage_label,attempted=SELF_TEST_ATTEMPTED)
 
 @app.post('/connect')
 def connect():
@@ -210,6 +211,28 @@ def restore_backup():
         if not 200<=result<300: return outcome('failed')
         result,_=call('POST',SESSION+'/connect',{})
         return outcome('restored' if 200<=result<300 else 'failed')
+    finally: LOCK.release()
+
+
+# One manually confirmed self-chat test per process. No recipient/message input,
+# contact lookup, campaign integration, scheduling, or automatic retry.
+@app.post('/send-test')
+def send_test():
+    global SELF_TEST_ATTEMPTED
+    owner_authorized()
+    if not LOCK.acquire(blocking=False): return outcome('busy')
+    try:
+        if SELF_TEST_ATTEMPTED: return outcome('test_done')
+        status,info=call('GET',SESSION)
+        phone=info.get('phone_number')
+        if (status!=200 or info.get('id')!='skblast-pilot' or
+                info.get('status') not in ACTIVE or info.get('is_logged_in') is not True or
+                not isinstance(phone,str) or not phone.isascii() or
+                not phone.isdigit() or not 8<=len(phone)<=15):
+            return outcome('test_not_ready')
+        SELF_TEST_ATTEMPTED=True
+        code,result=call('POST',SESSION+'/messages/text',{'to':phone,'text':'SKBLAST Waxum Pilot - tes koneksi akun sendiri.'})
+        return outcome('test_ok' if 200<=code<300 and result.get('success') is not False else 'test_failed')
     finally: LOCK.release()
 
 if __name__=='__main__':
