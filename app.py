@@ -45,6 +45,8 @@ def init():
     'CREATE TABLE IF NOT EXISTS campaigns (id INTEGER PRIMARY KEY, title TEXT NOT NULL, message TEXT NOT NULL, created_by INTEGER NOT NULL, created_at TEXT NOT NULL, status TEXT NOT NULL DEFAULT \'draft\')',
     'CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)',
     'CREATE TABLE IF NOT EXISTS deliveries (id INTEGER PRIMARY KEY, contact_id INTEGER NOT NULL, sender_id INTEGER NOT NULL, message TEXT NOT NULL, status TEXT NOT NULL, fee INTEGER NOT NULL, created_at TEXT NOT NULL, provider_id TEXT)',
+    'CREATE TABLE IF NOT EXISTS reviewed_send_requests (request_key TEXT PRIMARY KEY, user_id INTEGER NOT NULL, session_id INTEGER NOT NULL, contact_id INTEGER NOT NULL, campaign_id INTEGER NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE(campaign_id,contact_id))',
+    'CREATE TABLE IF NOT EXISTS reviewed_send_limits (user_id INT PRIMARY KEY, next_allowed_at TEXT NOT NULL, request_key TEXT)',
     'CREATE TABLE IF NOT EXISTS audit_logs (id INTEGER PRIMARY KEY, actor INTEGER, action TEXT NOT NULL, details TEXT, created_at TEXT NOT NULL)',
     'CREATE TABLE IF NOT EXISTS payout_accounts (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, method TEXT NOT NULL, provider TEXT NOT NULL, account_number TEXT NOT NULL, account_name TEXT NOT NULL, created_at TEXT NOT NULL)',
     'CREATE TABLE IF NOT EXISTS worker_earnings (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, amount INTEGER NOT NULL, note TEXT NOT NULL, created_at TEXT NOT NULL)',
@@ -1302,25 +1304,127 @@ def member_tariff():
     {% if estimate and active %}<div class="card"><h3>Tinjau isi pesan sebelum persetujuan</h3><div class="message-preview" style="white-space:pre-wrap;padding:14px;border:1px solid var(--line,#444);border-radius:10px">{{active.message}}</div><p class="muted">Ini hanya preview. Tidak ada pengiriman otomatis atau pemotongan saldo.</p></div><div class="card"><h3>Estimasi Pengiriman</h3><div class="grid"><div><span class="muted">Jumlah kontak</span><h2>{{quantity}}</h2></div><div><span class="muted">Biaya per pesan</span><h2>Rp {{'{:,}'.format((estimate//quantity)).replace(',','.')}}</h2></div><div><span class="muted">Estimasi total</span><h2 class="gold-text">Rp {{'{:,}'.format(estimate).replace(',','.')}}</h2></div><div><span class="muted">Estimasi durasi</span><h2>{{duration//60}} menit {{duration%60}} detik</h2></div></div><p class="muted">Perkiraan waktu dihitung dari jeda antar pesan. Estimasi biaya bukan pemotongan saldo dan belum membuat campaign.</p></div>{% endif %}
     <div class="card"><p class="muted">Kontak yang diproses harus sudah opt-in, belum opt-out, dan tersedia pada tarif yang dipilih. Pengiriman otomatis belum dimulai dari halaman estimasi ini.</p></div>''',ready_sessions=ready_sessions,tariffs=tariffs,active=active,selected_sender=selected_sender,selected_tariff=selected_tariff,quantity=quantity,delay=delay,estimate=estimate,duration=duration,error=error)
 
-@app.route('/sender/auto-blast-demo')
+@app.route('/sender/auto-blast-demo', methods=['GET','POST'])
 @login_required
 def blast_simulator():
     if session.get('role')!='worker':abort(403)
+    uid=int(session['uid'])
     try:sid=int(request.args.get('session_id','0'));tid=int(request.args.get('tariff_id','0'))
     except ValueError:abort(400)
-    if not owned_wa_session(int(session['uid']),sid):return redirect(url_for('sender'))
-    owner=query('SELECT consent FROM senders WHERE user_id=?',(session['uid'],),True)
-    active=query("SELECT cmp.message FROM tariffs t JOIN campaigns cmp ON cmp.id=t.campaign_id WHERE t.id=? AND t.active=1 AND cmp.status='active'",(tid,),True)
+    if not owned_wa_session(uid,sid):return redirect(url_for('sender'))
+    owner=query('SELECT consent FROM senders WHERE user_id=?',(uid,),True)
     if not owner or not owner['consent']:
-        return page('<h2>Auto Blast</h2><div class="card"><p>Izin sender belum aktif. Hubungi admin.</p></div>')
-    return page('''<p><a href="{{url_for('sender')}}">← Kembali ke Sender Saya</a></p><h2>Auto Blast Center</h2><p class="section-lead">Pilih jumlah kontak dan jeda. Isi pesan ditentukan Superadmin dan tidak dapat diedit member.</p>
+        return page('<h2>Pengiriman WA</h2><div class="card"><p>Izin sender belum aktif. Hubungi admin.</p></div>')
+    active=query("SELECT cmp.id AS campaign_id,cmp.message,t.fee FROM tariffs t JOIN campaigns cmp ON cmp.id=t.campaign_id WHERE t.id=? AND t.active=1 AND cmp.status='active'",(tid,),True)
+    from datetime import timedelta
+    def back():return redirect(url_for('blast_simulator',session_id=sid,tariff_id=tid))
+    def until(seconds):return (datetime.now(timezone.utc)+timedelta(seconds=seconds)).isoformat(timespec='seconds')
+    def review_key(token):
+        if not active or not isinstance(active.get('message'),str):return None
+        fingerprint=hmac.new(token.encode(),active['message'].encode(),'sha256').hexdigest()
+        return [token,sid,tid,int(active['campaign_id']),int(active['fee']),fingerprint]
+    if request.method=='POST':
+        verify_csrf()
+        token=request.form.get('review_token','')
+        reviewed=session.pop('reviewed_send',None)
+        if not token or not reviewed or reviewed!=review_key(token):
+            flash('Pratinjau tidak valid atau kampanye telah berubah. Tinjau lagi sebelum mengirim.');return back()
+        if request.form.get('confirm_recipient')!='yes':
+            flash('Konfirmasi izin penerima dan isi pesan terlebih dahulu.');return back()
+        try:delay=int(request.form.get('send_delay','60'))
+        except (ValueError,TypeError):delay=0
+        if not 60<=delay<=3600:
+            flash('Jeda harus 60–3600 detik.');return back()
+        session['reviewed_send_delay']=delay
+        message=active['message']
+        if not message.strip() or len(message)>2000:
+            flash('Isi pesan kosong atau terlalu panjang. Hubungi Superadmin.');return back()
+        phone=request.form.get('recipient_phone','').strip()
+        if not re.fullmatch(r'\+?[0-9]{8,16}',phone):
+            flash('Masukkan satu nomor internasional yang valid.');return back()
+        digits=phone.lstrip('+')
+        matches=query('SELECT id,phone,opted_in,opted_out,source,tariff_id FROM contacts WHERE phone IN (?,?)',(digits,'+'+digits))
+        if len(matches)!=1 or matches[0]['opted_in']!=1 or matches[0]['opted_out'] or not str(matches[0].get('source') or '').strip() or matches[0]['tariff_id']!=tid:
+            flash('Nomor tujuan belum memenuhi persyaratan izin dan tarif ini.');return back()
+        contact=matches[0]
+        state=gateway('GET',f'/session/{sid}',allow_error=True)
+        if not isinstance(state,dict) or state.get('status')!='ready':
+            flash('WhatsApp belum berstatus ready. Hubungkan kembali sebelum mengirim.');return back()
+        # A durable reservation prevents accidental replays, including concurrent form posts.
+        # One submission per campaign and contact; a definite pre-send rejection can be reviewed again.
+        try:
+            with connect() as c:
+                rate=c.execute(sql('''INSERT INTO reviewed_send_limits (user_id,next_allowed_at,request_key) VALUES (?,?,?)
+                    ON CONFLICT (user_id) DO UPDATE SET next_allowed_at=excluded.next_allowed_at,request_key=excluded.request_key
+                    WHERE reviewed_send_limits.next_allowed_at<=?'''),(uid,until(delay+90),token,now()))
+                if rate.rowcount!=1:
+                    c.rollback();flash('Jeda pengiriman belum selesai. Tunggu sebelum mengirim kontak selanjutnya.');return back()
+                claim=c.execute(sql("""INSERT INTO reviewed_send_requests (request_key,user_id,session_id,contact_id,campaign_id,status,created_at) VALUES (?,?,?,?,?,'submitting',?)
+                    ON CONFLICT (campaign_id,contact_id) DO UPDATE SET request_key=excluded.request_key,user_id=excluded.user_id,session_id=excluded.session_id,status='submitting',created_at=excluded.created_at
+                    WHERE reviewed_send_requests.status='rejected' AND reviewed_send_requests.request_key<>excluded.request_key"""),(token,uid,sid,contact['id'],active['campaign_id'],now()))
+                if claim.rowcount!=1:
+                    c.rollback();flash('Pengiriman kontak ini pada kampanye tersebut sudah tercatat. Periksa riwayat sebelum mengirim lagi.');return back()
+                c.commit()
+        except Exception:
+            app.logger.exception('Could not reserve reviewed send')
+            flash('Permintaan pengiriman tidak dapat dicatat. Tidak ada pesan yang dikirim.');return back()
+        # Recheck current consent, ownership, campaign and recipient before the external call.
+        def settle(status):
+            try:
+                with connect() as c:
+                    c.execute(sql('UPDATE reviewed_send_requests SET status=? WHERE request_key=?'),(status,token))
+                    c.execute(sql('UPDATE reviewed_send_limits SET next_allowed_at=?,request_key=NULL WHERE user_id=? AND request_key=?'),(until(delay),uid,token))
+                    c.commit()
+            except Exception:app.logger.exception('Could not update reviewed send state')
+        try:
+            current_owner=query('SELECT consent FROM senders WHERE user_id=?',(uid,),True)
+            current_contact=query('SELECT opted_in,opted_out,source,tariff_id FROM contacts WHERE id=? AND phone=?',(contact['id'],contact['phone']),True)
+            current_campaign=query("SELECT cmp.id AS campaign_id,cmp.message,t.fee FROM tariffs t JOIN campaigns cmp ON cmp.id=t.campaign_id WHERE t.id=? AND t.active=1 AND cmp.status='active'",(tid,),True)
+            if not current_owner or not current_owner['consent'] or not owned_wa_session(uid,sid) or current_campaign!=active or not current_contact or current_contact['opted_in']!=1 or current_contact['opted_out'] or not str(current_contact.get('source') or '').strip() or current_contact['tariff_id']!=tid:
+                settle('rejected');flash('Izin, tujuan, atau kampanye berubah. Tinjau kembali.');return back()
+        except Exception:
+            settle('rejected');app.logger.exception('Reviewed send preflight failed')
+            flash('Pengecekan izin gagal. Tidak ada pesan yang dikirim.');return back()
+        try:
+            result=gateway('POST','/send',{'user_id':sid,'phone':contact['phone'],'message':message})
+        except urllib.error.HTTPError as exc:
+            if exc.code in (400,401,409):
+                settle('rejected');flash('Gateway menolak pengiriman. Pastikan nomor dan koneksi valid sebelum mencoba lagi.')
+            else:
+                settle('uncertain');flash('Hasil pengiriman belum diketahui. Jangan kirim ulang sebelum memeriksa riwayat.')
+            return back()
+        except Exception:
+            settle('uncertain');app.logger.exception('Reviewed send gateway response uncertain')
+            flash('Hasil pengiriman belum diketahui. Jangan kirim ulang sebelum memeriksa riwayat.');return back()
+        provider_id=result.get('message_id') if isinstance(result,dict) and result.get('status')=='submitted' else None
+        if not isinstance(provider_id,str) or not 1<=len(provider_id)<=255:
+            settle('uncertain');flash('Gateway tidak memberikan bukti pengajuan yang valid. Jangan kirim ulang sebelum memeriksa riwayat.');return back()
+        try:
+            with connect() as c:
+                c.execute(sql('INSERT INTO deliveries (contact_id,sender_id,message,status,fee,created_at,provider_id) VALUES (?,?,?,?,?,?,?)'),(contact['id'],uid,message,'submitted',int(active['fee']),now(),provider_id))
+                c.execute(sql("UPDATE reviewed_send_requests SET status='submitted' WHERE request_key=?"),(token,))
+                c.execute(sql('UPDATE reviewed_send_limits SET next_allowed_at=?,request_key=NULL WHERE user_id=? AND request_key=?'),(until(delay),uid,token))
+                c.commit()
+        except Exception:
+            settle('uncertain');app.logger.exception('Reviewed send accepted but recording failed')
+            flash('Gateway menerima pesan tetapi pencatatan belum berhasil. Jangan kirim ulang. Hubungi Superadmin.');return back()
+        try:reconcile_ack(provider_id)
+        except Exception:app.logger.exception('Reviewed send ACK reconciliation failed')
+        try:audit('message_submitted',f'contact={contact["id"]},sender={sid}')
+        except Exception:app.logger.exception('Reviewed send audit failed')
+        flash('Satu pesan diajukan ke WhatsApp. Saldo hanya dikreditkan setelah ACK_SERVER terkonfirmasi.')
+        return back()
+    token=secrets.token_urlsafe(32)
+    session['reviewed_send']=review_key(token)
+    delay=session.get('reviewed_send_delay',60)
+    limit=query('SELECT next_allowed_at FROM reviewed_send_limits WHERE user_id=?',(uid,),True)
+    remaining=max(0,int((datetime.fromisoformat(limit['next_allowed_at'])-datetime.now(timezone.utc)).total_seconds())+1) if limit else 0
+    return page('''<p><a href="{{url_for('sender')}}">← Kembali ke Sender Saya</a></p><h2>Pengiriman WA</h2><p class="section-lead">Tinjau pesan dan nomor tujuan sebelum mengirim satu pesan.</p>
     <div class="card"><h3>Sender aktif</h3><p>WhatsApp Session: <strong>{{sid}}</strong> · <span class="ok">Izin aktif</span></p></div>
-    <div class="card"><h3>Tinjau isi pesan</h3>{% if active %}<div class="message-preview" style="white-space:pre-wrap;padding:14px;border:1px solid var(--line,#444);border-radius:10px">{{active.message}}</div><small class="muted">Tinjau pesan yang berkaitan dengan tarif ini. Simulasi tidak mengirim pesan.</small>{% else %}<p class="warn">Tarif belum siap. Pilih tarif yang sesuai atau hubungi Superadmin.</p>{% endif %}</div>
-    <div class="card"><h3>Pengaturan pengiriman</h3><label>Jumlah kontak<input id="blast-target" type="number" min="1" max="1000" value="50"></label><label>Jeda antar pesan (detik)<input id="blast-delay" type="number" min="10" max="3600" value="60"></label><p class="muted">Hanya kontak yang sudah memberikan persetujuan. Batas awal 1.000 kontak per campaign.</p><button id="blast-send" type="button" {% if not active %}disabled{% endif %}>SEND</button> <button id="blast-pause" type="button" disabled>PAUSE</button> <button id="blast-stop" type="button" disabled>STOP</button></div>
-    <div class="card"><h3>Progres campaign</h3><p id="blast-state">Siap · Belum ada pengiriman.</p><progress id="blast-progress" max="100" value="0" style="width:100%"></progress><p id="blast-count">0 / 0 diproses</p><p class="muted">Tampilan ini menyiapkan pengaturan dan kontrol campaign. Pengiriman otomatis nyata belum diaktifkan pada build ini karena alokasi kontak per member dan antrean persisten belum tersedia.</p></div>
-    <script>
-    (()=>{const $=id=>document.getElementById(id);let timer=null,paused=false,stopped=false,done=0,target=0;function clear(){if(timer){clearTimeout(timer);timer=null}}function draw(){$('blast-progress').max=target||1;$('blast-progress').value=done;$('blast-count').textContent=done+' / '+target+' diproses';$('blast-pause').disabled=stopped||done>=target;$('blast-stop').disabled=stopped||done>=target;$('blast-pause').textContent=paused?'RESUME':'PAUSE'}$('blast-send').onclick=()=>{target=Number($('blast-target').value);const delay=Number($('blast-delay').value);if(!Number.isInteger(target)||target<1||target>1000||!Number.isInteger(delay)||delay<10||delay>3600){alert('Jumlah 1–1000 dan jeda minimal 10 detik.');return}done=0;paused=false;stopped=false;$('blast-state').textContent='Preview konfigurasi siap. Pengiriman live belum aktif.';draw();};$('blast-pause').onclick=()=>{paused=!paused;$('blast-state').textContent=paused?'Campaign dijeda.':'Campaign siap dilanjutkan.';draw()};$('blast-stop').onclick=()=>{stopped=true;clear();$('blast-state').textContent='Campaign dihentikan.';draw()};draw()})();
-    </script>''',sid=sid,active=active)
+    <div class="card"><h3>Tinjau isi pesan</h3>{% if active %}<div class="message-preview" style="white-space:pre-wrap;padding:14px;border:1px solid var(--line,#444);border-radius:10px">{{active.message}}</div>{% else %}<p class="warn">Tarif belum siap. Pilih tarif yang memiliki kampanye aktif atau hubungi Superadmin.</p>{% endif %}</div>
+    <div class="card"><h3>Pengiriman satu kontak</h3>{% if active %}<form method="post" id="review-send"><input type="hidden" name="csrf_token" value="{{csrf_token()}}"><input type="hidden" name="review_token" value="{{token}}"><label>Nomor WhatsApp tujuan<input type="tel" name="recipient_phone" required maxlength="17" placeholder="+628xxxxxxxxxx" autocomplete="off"></label><p class="muted">Nomor harus sudah opt-in pada tarif ini. Daftar kontak tidak dibuka kepada mitra.</p><label>Jeda minimum setelah kirim (detik)<input type="number" name="send_delay" required min="60" max="3600" value="{{delay}}"></label><p id="send-cooldown" data-seconds="{{remaining}}" class="muted">{% if remaining %}Tunggu {{remaining}} detik sebelum kirim berikutnya.{% endif %}</p><label><input type="checkbox" name="confirm_recipient" value="yes" required> Saya berwenang memakai sesi ini, telah meninjau isi pesan, dan penerima telah setuju menerima pesan ini.</label><button id="blast-send" type="submit" {% if remaining %}disabled{% endif %}>SEND</button></form>{% else %}<button id="blast-send" type="button" disabled>SEND</button>{% endif %}</div>
+    <div class="card"><h3>Status pengiriman</h3><p class="muted">Satu penerima per klik. Status diajukan tidak berarti pesan diterima; saldo mengikuti ACK_SERVER.</p></div>
+    <script>(()=>{const form=document.getElementById('review-send');if(!form)return;const send=document.getElementById('blast-send'),notice=document.getElementById('send-cooldown');let remaining=Number(notice.dataset.seconds)||0;let submitting=false;const draw=()=>{notice.textContent=remaining>0?'Tunggu '+remaining+' detik sebelum kirim berikutnya.':'';send.disabled=submitting||remaining>0;};draw();if(remaining>0){const end=Date.now()+remaining*1000;const tick=setInterval(()=>{remaining=Math.max(0,Math.ceil((end-Date.now())/1000));draw();if(!remaining)clearInterval(tick);},250);}form.addEventListener('submit',e=>{if(submitting||remaining>0){e.preventDefault();return}submitting=true;send.disabled=true;send.textContent='Mengirim...';});})();</script>''',sid=sid,active=active,token=token,delay=delay,remaining=remaining)
 
 
 init()
