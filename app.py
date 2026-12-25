@@ -37,6 +37,7 @@ def query(q,args=(),one=False):
 
 def init():
     stmts=[
+    'CREATE TABLE IF NOT EXISTS waxum_pilot_backup (backup_id TEXT PRIMARY KEY, encrypted_blob TEXT NOT NULL, updated_at TEXT NOT NULL)',
     'CREATE TABLE IF NOT EXISTS waxum_pilot_status (pilot_id TEXT PRIMARY KEY, gateway_status TEXT NOT NULL, checked_at TEXT NOT NULL)',
     'CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, username TEXT UNIQUE NOT NULL, password_hash TEXT NOT NULL, role TEXT NOT NULL, created_at TEXT NOT NULL, referral_code TEXT, own_referral_code TEXT, referred_by_user_id INTEGER)',
     'CREATE TABLE IF NOT EXISTS senders (id INTEGER PRIMARY KEY, user_id INTEGER UNIQUE NOT NULL, display_name TEXT NOT NULL, phone TEXT, consent INTEGER NOT NULL DEFAULT 0, consent_at TEXT, revoked_at TEXT, connection_status TEXT NOT NULL DEFAULT \'not_connected\', deleted_at TEXT)',
@@ -1459,7 +1460,36 @@ def waxum_pilot_admin():
             flash('Pengecekan selesai, tetapi pencatatan status belum berhasil.')
         return redirect(url_for('waxum_pilot_admin'))
     last=query('SELECT gateway_status,checked_at FROM waxum_pilot_status WHERE pilot_id=?',('qr-pilot',),True)
-    return page('''<p><a href="{{url_for('dashboard')}}">← Kembali ke Dasbor</a></p><h2>Waxum Gateway</h2><div class="card"><h3>Pengujian QR</h3><p>Gateway uji berjalan terpisah dari gateway produksi. Status: <strong>{{last.gateway_status if last else 'Belum diperiksa'}}</strong></p>{% if last %}<p class="muted">Terakhir diperiksa: {{last.checked_at}}</p>{% endif %}<form method="post"><input type="hidden" name="csrf_token" value="{{csrf_token()}}"><button type="submit">Periksa koneksi</button></form><p><a class="wd-action" href="{{pilot_url}}" target="_blank" rel="noopener noreferrer">Buka QR pilot →</a></p><p class="muted">Akses QR pilot memerlukan kata sandi operator. Coba hanya dengan perangkat uji milik sendiri. Status pemeriksaan tersimpan di database; autentikasi perangkat pilot masih sementara dan dapat hilang saat Render Free berhenti.</p></div>''',last=last,pilot_url=WAXUM_PILOT_URL)
+    return page('''<p><a href="{{url_for('dashboard')}}">← Kembali ke Dasbor</a></p><h2>Waxum Gateway</h2><div class="card"><h3>Pengujian QR</h3><p>Gateway uji berjalan terpisah dari gateway produksi. Status: <strong>{{last.gateway_status if last else 'Belum diperiksa'}}</strong></p>{% if last %}<p class="muted">Terakhir diperiksa: {{last.checked_at}}</p>{% endif %}<form method="post"><input type="hidden" name="csrf_token" value="{{csrf_token()}}"><button type="submit">Periksa koneksi</button></form><p><a class="wd-action" href="{{pilot_url}}" target="_blank" rel="noopener noreferrer">Buka QR pilot →</a></p><p class="muted">Akses QR pilot memerlukan kata sandi operator. Coba hanya dengan perangkat uji milik sendiri. Status pemeriksaan tersimpan di database. Cadangan terenkripsi tersedia untuk satu akun uji melalui halaman pilot jika sinkronisasi storage telah dikonfigurasi.</p></div>''',last=last,pilot_url=WAXUM_PILOT_URL)
+
+
+# One encrypted backup for the isolated owner-authorized QR pilot only.
+@app.route('/internal/waxum-pilot-backup',methods=['GET','HEAD','PUT'])
+def waxum_pilot_backup():
+    import base64
+    token=os.environ.get('WAXUM_PILOT_BACKUP_TOKEN','')
+    auth=request.headers.get('Authorization','')
+    if not DB_URL or len(token)<32 or not hmac.compare_digest(auth.encode(),('Bearer '+token).encode()):
+        abort(403)
+    headers={'Cache-Control':'no-store','X-Waxum-Pilot-Storage':'ready','X-Content-Type-Options':'nosniff'}
+    limit=1572864
+    if request.method=='PUT':
+        if request.mimetype!='application/octet-stream' or request.content_length is None or not 32<=request.content_length<=limit:
+            abort(400)
+        blob=request.get_data(cache=False)
+        if not blob.startswith(b'WXP1') or len(blob)!=request.content_length:
+            abort(400)
+        value=base64.b64encode(blob).decode('ascii')
+        query('INSERT INTO waxum_pilot_backup (backup_id,encrypted_blob,updated_at) VALUES (?,?,?) ON CONFLICT (backup_id) DO UPDATE SET encrypted_blob=excluded.encrypted_blob,updated_at=excluded.updated_at',('qr-pilot',value,now()))
+        return Response(status=204,headers=headers)
+    if request.method=='HEAD':
+        row=query('SELECT updated_at FROM waxum_pilot_backup WHERE backup_id=?',('qr-pilot',),True)
+        return Response(status=200 if row else 404,headers=headers)
+    row=query('SELECT encrypted_blob FROM waxum_pilot_backup WHERE backup_id=?',('qr-pilot',),True)
+    if row is None: return Response(status=404,headers=headers)
+    blob=base64.b64decode(row['encrypted_blob'],validate=True)
+    if not blob.startswith(b'WXP1') or len(blob)>limit: abort(500)
+    return Response(blob,mimetype='application/octet-stream',headers=headers)
 
 init()
 if __name__=='__main__':app.run(debug=False,port=int(os.environ.get('PORT',5000)))
