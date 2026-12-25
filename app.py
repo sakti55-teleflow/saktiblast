@@ -37,6 +37,7 @@ def query(q,args=(),one=False):
 
 def init():
     stmts=[
+    'CREATE TABLE IF NOT EXISTS waxum_pilot_status (pilot_id TEXT PRIMARY KEY, gateway_status TEXT NOT NULL, checked_at TEXT NOT NULL)',
     'CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, username TEXT UNIQUE NOT NULL, password_hash TEXT NOT NULL, role TEXT NOT NULL, created_at TEXT NOT NULL, referral_code TEXT, own_referral_code TEXT, referred_by_user_id INTEGER)',
     'CREATE TABLE IF NOT EXISTS senders (id INTEGER PRIMARY KEY, user_id INTEGER UNIQUE NOT NULL, display_name TEXT NOT NULL, phone TEXT, consent INTEGER NOT NULL DEFAULT 0, consent_at TEXT, revoked_at TEXT, connection_status TEXT NOT NULL DEFAULT \'not_connected\', deleted_at TEXT)',
     'CREATE TABLE IF NOT EXISTS wa_sessions (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, label TEXT NOT NULL, phone TEXT, created_at TEXT NOT NULL)',
@@ -268,6 +269,13 @@ def set_language():
 TRANSLATION_TERMS={'Selamat Datang di': 'Welcome to', 'SMART SENDER MANAGEMENT': 'SMART SENDER MANAGEMENT', 'Smart Sender Management · Connect • Send • Earn': 'Smart Sender Management · Connect • Send • Earn', 'Butuh bantuan? Hubungi kami.': 'Need help? Contact us.', '🔔 Permintaan Withdraw Baru': '🔔 New Withdrawal Request', 'Lihat permintaan →': 'View requests →', 'Tutup': 'Close', '🔔 Pesan Telegram baru masuk': '🔔 New Telegram message', 'Permintaan Withdraw': 'Withdrawal Requests', 'menunggu': 'pending', 'Pekerja': 'Worker', 'Nominal': 'Amount', 'Waktu': 'Time', 'Belum ada permintaan withdraw yang menunggu.': 'No pending withdrawal requests.', 'Proses Withdraw →': 'Process Withdrawals →', 'Command Center': 'Command Center', 'Ringkasan operasional dan sender yang terhubung.': 'Operational overview and connected senders.', 'Daftar Sender': 'Sender List', 'Status koneksi aktual tersedia pada halaman Sender setelah pekerja memberi izin.': 'Actual connection status is available on the Sender page after worker consent.', 'Nomor': 'Number', 'Izin': 'Permission', 'Koneksi': 'Connection', 'Aktif': 'Active', 'Tidak aktif': 'Inactive', 'Belum diperiksa': 'Not checked', 'Tambah Sesi WhatsApp': 'Add WhatsApp Session', 'Nama Sesi': 'Session Name', 'Nomor (opsional untuk Scan QR)': 'Number (optional for QR scan)', '+ Tambah Sesi': '+ Add Session', 'Hubungkan / Scan QR': 'Connect / Scan QR', 'Hapus WhatsApp': 'Delete WhatsApp', 'Cabut Izin Semua Sesi': 'Revoke Permission for All Sessions', 'Setujui / Perbarui Izin': 'Grant / Update Permission', 'Paket Tersedia': 'Available Plans', 'Pilih Paket': 'Choose Plan', 'Harga': 'Price', 'Harga per pesan': 'Price per message', 'Kontak Aktif': 'Active Contacts', 'Kontak aktif': 'Active contacts', 'Simulasi Auto Blast': 'Auto Blast Simulation', 'Mulai Simulasi': 'Start Simulation', 'Status': 'Status', 'Nama': 'Name', 'Aksi': 'Actions', 'Simpan': 'Save', 'Hapus': 'Delete', 'Batal': 'Cancel', 'Tambah': 'Add', 'Kembali': 'Back', 'Kirim': 'Send', 'Cari': 'Search', 'Pilih': 'Select', 'Semua': 'All', 'Tanggal': 'Date', 'Total': 'Total', 'Detail': 'Details', 'Keterangan': 'Description', 'Catatan': 'Notes', 'Pesan': 'Message', 'Balas': 'Reply', 'Kirim Pesan': 'Send Message', 'Berhasil': 'Successful', 'Gagal': 'Failed', 'Menunggu': 'Pending', 'Selesai': 'Completed', 'Impor Kontak': 'Import Contacts', 'Import Contact': 'Import Contacts', 'Database Pusat': 'Central Database', 'Alokasi per Paket': 'Allocation by Plan', 'Jumlah kontak dari stok pusat': 'Contacts to allocate from central stock', 'Alokasikan Kontak': 'Allocate Contacts', 'kontak aktif': 'active contacts', 'Download Template Excel': 'Download Excel Template', 'Unggah File': 'Upload File', 'Import Kontak': 'Import Contacts', 'Impor': 'Import', 'Stok Kontak': 'Contact Stock', 'Stok pusat': 'Central stock', 'Kontak': 'Contacts', 'Kontak tersedia': 'Available contacts', 'Nama Kontak': 'Contact Name', 'Nomor WhatsApp': 'WhatsApp Number', 'Sumber': 'Source', 'Persetujuan': 'Consent', 'Terdaftar': 'Registered', 'Belum ada data.': 'No data available.', 'Belum ada data': 'No data available', 'Daftar Paket': 'Plan List', 'Tambah Paket': 'Add Plan', 'Nama Paket': 'Plan Name', 'Tarif': 'Rate', 'Tarif Pesan': 'Message Rates', 'Simpan Tarif': 'Save Rates', 'Kampanye': 'Campaigns', 'Buat Kampanye': 'Create Campaign', 'Judul': 'Title', 'Isi Pesan': 'Message Content', 'Daftar Kampanye': 'Campaign List', 'Pengiriman': 'Deliveries', 'Riwayat Pengiriman': 'Delivery History', 'Audit': 'Audit', 'Log Audit': 'Audit Log', 'Aktivitas': 'Activity', 'Kotak Masuk Telegram': 'Telegram Inbox', 'Pengaturan Kotak Masuk': 'Inbox Settings', 'Anggota': 'Members', 'Tambah Member': 'Add Member', 'Daftar Member': 'Member List', 'Username': 'Username', 'Password': 'Password', 'Ganti Password': 'Change Password', 'Password baru': 'New Password', 'Ulangi password': 'Confirm Password', 'Simpan Password': 'Save Password', 'Gunakan password baru minimal 10 karakter.': 'Use a new password of at least 10 characters.', 'Reset Password': 'Reset Password', 'Penarikan': 'Withdrawals', 'Ajukan Withdraw': 'Request Withdrawal', 'Saldo': 'Balance', 'Saldo Tersedia': 'Available Balance', 'Jumlah Penarikan': 'Withdrawal Amount', 'Riwayat Withdraw': 'Withdrawal History', 'Disetujui': 'Approved', 'Ditolak': 'Rejected', 'Setujui': 'Approve', 'Tolak': 'Reject', 'Masuk ke SKBLAST': 'Log in to SKBLAST', 'Kelola sender dan penghasilan dalam satu tempat.': 'Manage senders and earnings in one place.', 'Masuk': 'Log In', 'Daftar': 'Register', 'Keluar': 'Log Out', 'Lupa Password?': 'Forgot Password?', 'Dashboard': 'Dashboard', 'Dasbor': 'Dashboard', 'WhatsApp Saya': 'My WhatsApp Accounts', 'Sender Saya': 'My Senders', 'Pengaturan': 'Settings', 'Pembaruan': 'Updates', 'Buat': 'Create', 'Simpan Perubahan': 'Save Changes', 'Pilih file Excel (.xlsx), CSV, atau TSV.': 'Choose an Excel (.xlsx), CSV, or TSV file.'}
 
 def page(body,**ctx):
+    if session.get('role')=='admin' and request.endpoint=='dashboard':
+        try:
+            ctx['waxum_last']=query('SELECT gateway_status,checked_at FROM waxum_pilot_status WHERE pilot_id=?',('qr-pilot',),True)
+        except Exception:
+            app.logger.exception('Waxum pilot status could not be read')
+            ctx['waxum_last']=None
+        body += '''<div class="card"><h3>Waxum Gateway · Pilot QR</h3><p>Status gateway uji: <strong>{{waxum_last.gateway_status if waxum_last else 'Belum diperiksa'}}</strong>{% if waxum_last %} · {{waxum_last.checked_at}}{% endif %}</p><p class="muted">Gateway produksi tetap digunakan. Pilot terpisah untuk pengujian satu perangkat.</p><a class="wd-action" href="{{url_for('waxum_pilot_admin')}}">Lihat status / buka QR pilot →</a></div>'''
     tg=setting_value('cs_telegram',os.environ.get('TELEGRAM_BOT_USERNAME','')).lstrip('@')
     wa=re.sub(r'\D','',setting_value('cs_whatsapp',''))
     return render_template_string(BASE,content=render_template_string(body,**ctx),cs_telegram=tg,cs_whatsapp=wa,ui_lang=session.get('ui_lang','id'),ui_text=UI_EN if session.get('ui_lang')=='en' else UI_ID,translation_terms=TRANSLATION_TERMS)
@@ -1426,6 +1434,32 @@ def blast_simulator():
     <div class="card"><h3>Status pengiriman</h3><p class="muted">Satu penerima per klik. Status diajukan tidak berarti pesan diterima; saldo mengikuti ACK_SERVER.</p></div>
     <script>(()=>{const form=document.getElementById('review-send');if(!form)return;const send=document.getElementById('blast-send'),notice=document.getElementById('send-cooldown');let remaining=Number(notice.dataset.seconds)||0;let submitting=false;const draw=()=>{notice.textContent=remaining>0?'Tunggu '+remaining+' detik sebelum kirim berikutnya.':'';send.disabled=submitting||remaining>0;};draw();if(remaining>0){const end=Date.now()+remaining*1000;const tick=setInterval(()=>{remaining=Math.max(0,Math.ceil((end-Date.now())/1000));draw();if(!remaining)clearInterval(tick);},250);}form.addEventListener('submit',e=>{if(submitting||remaining>0){e.preventDefault();return}submitting=true;send.disabled=true;send.textContent='Mengirim...';});})();</script>''',sid=sid,active=active,token=token,delay=delay,remaining=remaining)
 
+
+# Separate, admin-only connectivity pilot. No production sessions or credentials are transferred.
+WAXUM_PILOT_URL='https://saktiblast-waxum-pilot.onrender.com'
+@app.route('/admin/waxum-pilot',methods=['GET','POST'])
+@admin_only
+def waxum_pilot_admin():
+    if request.method=='POST':
+        verify_csrf()
+        state='unavailable'
+        try:
+            req=urllib.request.Request(WAXUM_PILOT_URL+'/health',headers={'Accept':'application/json'},method='GET')
+            with urllib.request.urlopen(req,timeout=10) as response:
+                data=json.loads(response.read(4096))
+                if response.status==200 and isinstance(data,dict) and data.get('ok') is True and data.get('mode')=='isolated-qr-pilot':
+                    state='online'
+        except (OSError,ValueError,urllib.error.URLError):
+            app.logger.info('Waxum pilot health check unavailable')
+        try:
+            query('INSERT INTO waxum_pilot_status (pilot_id,gateway_status,checked_at) VALUES (?,?,?) ON CONFLICT (pilot_id) DO UPDATE SET gateway_status=excluded.gateway_status,checked_at=excluded.checked_at',('qr-pilot',state,now()))
+            flash('Status gateway pilot disimpan.' if state=='online' else 'Gateway uji belum merespons. Render Free dapat perlu waktu untuk bangun; coba kembali.')
+        except Exception:
+            app.logger.exception('Waxum pilot status write failed')
+            flash('Pengecekan selesai, tetapi pencatatan status belum berhasil.')
+        return redirect(url_for('waxum_pilot_admin'))
+    last=query('SELECT gateway_status,checked_at FROM waxum_pilot_status WHERE pilot_id=?',('qr-pilot',),True)
+    return page('''<p><a href="{{url_for('dashboard')}}">← Kembali ke Dasbor</a></p><h2>Waxum Gateway</h2><div class="card"><h3>Pengujian QR</h3><p>Gateway uji berjalan terpisah dari gateway produksi. Status: <strong>{{last.gateway_status if last else 'Belum diperiksa'}}</strong></p>{% if last %}<p class="muted">Terakhir diperiksa: {{last.checked_at}}</p>{% endif %}<form method="post"><input type="hidden" name="csrf_token" value="{{csrf_token()}}"><button type="submit">Periksa koneksi</button></form><p><a class="wd-action" href="{{pilot_url}}" target="_blank" rel="noopener noreferrer">Buka QR pilot →</a></p><p class="muted">Akses QR pilot memerlukan kata sandi operator. Coba hanya dengan perangkat uji milik sendiri. Status pemeriksaan tersimpan di database; autentikasi perangkat pilot masih sementara dan dapat hilang saat Render Free berhenti.</p></div>''',last=last,pilot_url=WAXUM_PILOT_URL)
 
 init()
 if __name__=='__main__':app.run(debug=False,port=int(os.environ.get('PORT',5000)))
