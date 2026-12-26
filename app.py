@@ -482,16 +482,16 @@ def sender():
 {% for item in items %}
 <div class="card device-slot" id="wa-{{item.id}}">
 <small class="device-slot-label">Slot {{loop.index}}</small>
-<h3>{{item.label}}</h3><p>Nomor: {{item.phone or 'Belum diisi'}}</p>
+<h3>{{'Blast Sekarang' if (item.label or '')|trim|lower=='tester' else item.label}}</h3><p>Nomor: {{item.phone or 'Belum diisi'}}</p>
 <p>Status: <strong id="wa-status-{{item.id}}">{{'Belum diperiksa' if owner.consent else 'Izin nonaktif'}}</strong></p>
 {% if owner.consent %}
 <div id="wa-qr-{{item.id}}"></div>
 <button type="button" class="wa-connect-btn" data-session-id="{{item.id}}">Hubungkan / Scan QR</button>
 <div id="wa-tools-{{item.id}}" hidden style="margin-top:16px">
-  <h4>Pengaturan untuk {{item.label}}</h4>
+  <h4>Pengaturan pengiriman</h4>
   <p class="muted">WhatsApp sudah terhubung. Setiap sesi memiliki pengaturan tersendiri.</p>
-  {% if selected_tariff %}<a class="wd-action" href="{{url_for('blast_simulator',session_id=item.id,tariff_id=selected_tariff.id)}}">Buka Simulasi Auto Blast Sesi Ini</a>{% else %}<p>Pilih tarif untuk membuka simulasi perangkat ini.</p>{% endif %}
-  <p class="muted">Simulasi tidak mengirim pesan sungguhan atau mengubah saldo.</p>
+  {% if selected_tariff %}<a class="wd-action" href="{{url_for('blast_simulator',session_id=item.id,tariff_id=selected_tariff.id)}}">Blast Sekarang</a>{% else %}<p>Pilih tarif untuk membuka pengaturan pengiriman perangkat ini.</p>{% endif %}
+  <p class="muted">Pengiriman manual, satu penerima per konfirmasi.</p>
 </div>
 {% endif %}
 <form method="post" action="{{sender_url}}" class="wa-delete-form" data-delete-label="{{item.label}}" style="margin-top:10px">
