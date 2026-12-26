@@ -1366,16 +1366,34 @@ def blast_simulator():
         COUNT(CASE WHEN status IN ('submitting','uncertain') THEN 1 END) AS pending,
         COUNT(CASE WHEN status IN ('submitted','submitting','uncertain') THEN 1 END) AS reserved
         FROM reviewed_send_requests WHERE user_id=? AND campaign_id=?""",(uid,active['campaign_id']),True) if active else {'submitted':0,'pending':0,'reserved':0}
-    if request.method=='POST' and request.form.get('review_action')=='set_goal':
+    # Controls affect only the current manual review session; no queue or automatic sends.
+    control_scope=[uid,sid,tid,int(active['campaign_id'])] if active else None
+    saved_control=session.get('manual_review_control') or {}
+    review_state=saved_control.get('state','ready') if saved_control.get('scope')==control_scope else 'ready'
+    if review_state not in ('ready','paused','stopped'):review_state='ready'
+    review_action=request.form.get('review_action','') if request.method=='POST' else ''
+    if review_action in ('pause','stop','resume'):
         verify_csrf()
-        try:target=int(request.form.get('target_count','0'))
-        except (TypeError,ValueError):target=0
+        if not active:return back()
+        review_state={'pause':'paused','stop':'stopped','resume':'ready'}[review_action]
+        session['manual_review_control']={'scope':control_scope,'state':review_state}
+        session.pop('reviewed_send',None);session.pop('manual_pick_options',None)
+        flash({'paused':'Review dijeda.','stopped':'Review dihentikan. Riwayat tetap tersimpan.','ready':'Review dilanjutkan. Pilih dan konfirmasi satu kontak.'}[review_state]);return back()
+    if review_action=='set_goal':
+        verify_csrf()
+        try:
+            target=int(request.form.get('target_count','0'))
+            setting_delay=int(request.form.get('send_delay',session.get('reviewed_send_delay',60)))
+        except (TypeError,ValueError):target=0;setting_delay=0
+        if not 60<=setting_delay<=3600:
+            flash('Jeda harus 60–3600 detik.');return back()
         if not active or not 1<=target<=1000 or target<progress['reserved']:
             flash('Target harus 1–1.000 dan tidak kurang dari pengajuan yang sudah tercatat.');return back()
         query("""INSERT INTO manual_review_goals (user_id,campaign_id,target_count,updated_at) VALUES (?,?,?,?)
             ON CONFLICT (user_id,campaign_id) DO UPDATE SET target_count=excluded.target_count,updated_at=excluded.updated_at""",(uid,active['campaign_id'],target,now()))
         session.pop('reviewed_send',None);session.pop('manual_pick_options',None)
-        flash('Target review tersimpan. Pilih penerima sendiri sebelum SEND.');return back()
+        session['reviewed_send_delay']=setting_delay
+        flash('Pengaturan tersimpan. Pilih penerima sebelum SEND.');return back()
     available=query("""SELECT COUNT(*) AS n FROM contacts c WHERE c.tariff_id=? AND c.opted_in=1 AND c.opted_out=0
         AND TRIM(COALESCE(c.source,''))<>'' AND NOT EXISTS (SELECT 1 FROM reviewed_send_requests r
         WHERE r.contact_id=c.id AND r.campaign_id=? AND r.status<>'rejected')""",(tid,active['campaign_id']),True)['n'] if active else 0
@@ -1387,7 +1405,7 @@ def blast_simulator():
     if pick_token:
         options=session.get('manual_pick_options') or {}
         picked=next((item[1] for item in options.get('items',[]) if item[0]==pick_token),None) if options.get('scope')==picker_scope else None
-        if not active or not goal or goal_complete or not picked:
+        if not active or not goal or goal_complete or not picked or review_state!='ready':
             flash('Pilihan kontak tidak berlaku. Buka kembali daftar kontak.');return back()
         selection=query("""SELECT c.id,c.name,c.phone FROM contacts c WHERE c.id=? AND c.tariff_id=?
             AND c.opted_in=1 AND c.opted_out=0 AND TRIM(COALESCE(c.source,''))<>''
@@ -1398,7 +1416,7 @@ def blast_simulator():
         selection_origin='picker'
     contact_options=[]
     browse=request.method=='GET' and request.args.get('browse')=='1' and not pick_token
-    if browse and active and goal and not goal_complete:
+    if browse and active and goal and not goal_complete and review_state=='ready':
         # Read-only, limited and masked. No recipient is chosen automatically.
         candidates=query("""SELECT c.id,c.name,c.phone FROM contacts c WHERE c.tariff_id=? AND c.opted_in=1 AND c.opted_out=0
             AND TRIM(COALESCE(c.source,''))<>'' AND NOT EXISTS (SELECT 1 FROM reviewed_send_requests r
@@ -1415,6 +1433,8 @@ def blast_simulator():
         return [token,sid,tid,int(active['campaign_id']),int(active['fee']),fingerprint,selection['review_id'] if selection else None,selection['id'] if selection else None,selection_origin]
     if request.method=='POST':
         verify_csrf()
+        if review_state!='ready':
+            flash('Review sedang dijeda atau dihentikan. Klik LANJUT sebelum mengirim.');return back()
         token=request.form.get('review_token','')
         reviewed=session.pop('reviewed_send',None)
         if not token or not reviewed or reviewed!=review_key(token):
@@ -1522,14 +1542,31 @@ def blast_simulator():
     delay=session.get('reviewed_send_delay',60)
     limit=query('SELECT next_allowed_at FROM reviewed_send_limits WHERE user_id=?',(uid,),True)
     remaining=max(0,int((datetime.fromisoformat(limit['next_allowed_at'])-datetime.now(timezone.utc)).total_seconds())+1) if limit else 0
-    return page('''<p><a href="{{url_for('sender')}}">← Kembali ke Sender Saya</a></p><h2>Pengiriman WA</h2><p class="section-lead">Tinjau pesan dan nomor tujuan sebelum mengirim satu pesan.</p>
+    return page('''<p><a href="{{url_for('sender')}}">← Kembali ke Sender Saya</a></p><h2>Pengiriman WA</h2>
     <div class="card"><h3>Sender aktif</h3><p>WhatsApp Session: <strong>{{sid}}</strong> · <span class="ok">Izin aktif</span></p></div>
-    <div class="card"><h3>Tinjau isi pesan</h3>{% if active %}<div class="message-preview" style="white-space:pre-wrap;padding:14px;border:1px solid var(--line,#444);border-radius:10px">{{active.message}}</div>{% else %}<p class="warn">Tarif belum siap. Pilih tarif yang memiliki kampanye aktif atau hubungi Superadmin.</p>{% endif %}</div>
-    {% if active %}<div class="card"><h3>Target pengiriman</h3><p>{{available}} kontak opt-in tersedia pada tarif ini.</p><form method="post" action="{{url_for('blast_simulator',session_id=sid,tariff_id=tid)}}"><input type="hidden" name="csrf_token" value="{{csrf_token()}}"><input type="hidden" name="review_action" value="set_goal"><label>Jumlah target kontak<input type="number" name="target_count" min="{{[1,progress.reserved]|max}}" max="1000" required value="{{goal.target_count if goal else ''}}"></label><button>Simpan target</button></form>{% if goal %}<p>{{progress.submitted}} / {{goal.target_count}} diajukan · {{progress.pending}} sedang dicek/belum pasti</p><progress value="{{progress.reserved}}" max="{{goal.target_count}}" style="width:100%"></progress><p class="muted">Target dihitung per kampanye, termasuk riwayat pengajuan yang sudah ada. Bukan antrean otomatis.</p>{% if goal_complete %}<p class="ok">Target sudah tercapai.</p>{% else %}<p><a class="wd-action" href="{{url_for('blast_simulator',session_id=sid,tariff_id=tid,browse=1)}}">Lihat pilihan kontak impor</a></p>{% endif %}{% endif %}</div>{% endif %}
-    {% if browse and goal and not goal_complete %}<div class="card"><h3>Pilih satu kontak</h3>{% if contact_options %}<form method="get" action="{{url_for('blast_simulator')}}"><input type="hidden" name="session_id" value="{{sid}}"><input type="hidden" name="tariff_id" value="{{tid}}"><label>Kontak opt-in sesuai tarif<select name="pick" required><option value="" selected>Pilih satu kontak</option>{% for opt in contact_options %}<option value="{{opt.choice}}">{{opt.label}}</option>{% endfor %}</select></label><button>Tinjau kontak</button></form><p class="muted">Maksimal 10 pilihan tersamar. Nomor lengkap hanya muncul pada pilihan yang ditinjau. Tidak ada kontak yang terpilih otomatis.</p>{% else %}<p class="muted">Tidak ada kontak opt-in yang tersedia untuk kampanye ini.</p>{% endif %}</div>{% endif %}
-    <div class="card"><h3>Pengiriman satu kontak</h3>{% if active and not goal_complete %}<form method="post" id="review-send"><input type="hidden" name="csrf_token" value="{{csrf_token()}}"><input type="hidden" name="review_token" value="{{token}}">{% if selection %}<p><strong>{{'Kontak pilihan sendiri' if selection_origin=='picker' else 'Kontak pilihan Superadmin'}}</strong></p><p>{{selection.name}} · {{selection.phone}}</p><p class="muted">Kontak dari database impor. Periksa sebelum menekan SEND. Kontak berikutnya tidak dipilih otomatis.</p>{% else %}<label>Nomor WhatsApp tujuan<input type="tel" name="recipient_phone" required maxlength="17" placeholder="+628xxxxxxxxxx" autocomplete="off"></label><p class="muted">Belum ada kontak dipilih Superadmin. Nomor manual harus sudah opt-in pada tarif ini.</p>{% endif %}<label>Jeda minimum setelah kirim (detik)<input type="number" name="send_delay" required min="60" max="3600" value="{{delay}}"></label><p id="send-cooldown" data-seconds="{{remaining}}" class="muted">{% if remaining %}Tunggu {{remaining}} detik sebelum kirim berikutnya.{% endif %}</p><label><input type="checkbox" name="confirm_recipient" value="yes" required> Saya berwenang memakai sesi ini, telah meninjau isi pesan, dan penerima telah setuju menerima pesan ini.</label><button id="blast-send" type="submit" {% if remaining %}disabled{% endif %}>SEND</button></form>{% else %}<button id="blast-send" type="button" disabled>SEND</button>{% endif %}</div>
-    <div class="card"><h3>Status pengiriman</h3><p class="muted">Satu penerima per klik. Status diajukan tidak berarti pesan diterima; saldo mengikuti ACK_SERVER.</p></div>
-    <script>(()=>{const form=document.getElementById('review-send');if(!form)return;const send=document.getElementById('blast-send'),notice=document.getElementById('send-cooldown');let remaining=Number(notice.dataset.seconds)||0;let submitting=false;const draw=()=>{notice.textContent=remaining>0?'Tunggu '+remaining+' detik sebelum kirim berikutnya.':'';send.disabled=submitting||remaining>0;};draw();if(remaining>0){const end=Date.now()+remaining*1000;const tick=setInterval(()=>{remaining=Math.max(0,Math.ceil((end-Date.now())/1000));draw();if(!remaining)clearInterval(tick);},250);}form.addEventListener('submit',e=>{if(submitting||remaining>0){e.preventDefault();return}submitting=true;send.disabled=true;send.textContent='Mengirim...';});})();</script>''',sid=sid,tid=tid,active=active,token=token,delay=delay,remaining=remaining,selection=selection,selection_origin=selection_origin,goal=goal,progress=progress,goal_complete=goal_complete,browse=browse,contact_options=contact_options,available=available)
+    <div class="card"><h3>Tinjau isi pesan</h3>{% if active %}<div class="message-preview" style="white-space:pre-wrap;padding:14px;border:1px solid var(--line,#444);border-radius:10px">{{active.message}}</div>{% else %}<p class="warn">Tarif belum siap. Pilih tarif yang sesuai atau hubungi Superadmin.</p>{% endif %}</div>
+    <div class="card"><h3>Pengaturan pengiriman</h3>
+      <form method="post" id="review-settings" action="{{url_for('blast_simulator',session_id=sid,tariff_id=tid)}}"><input type="hidden" name="csrf_token" value="{{csrf_token()}}"><input type="hidden" name="review_action" value="set_goal">
+        <label>Jumlah kontak<input type="number" name="target_count" min="{{[1,progress.reserved]|max}}" max="1000" value="{{goal.target_count if goal else ([50,progress.reserved]|max)}}" required {% if not active %}disabled{% endif %}></label>
+        <label>Jeda antar pesan (detik)<input type="number" name="send_delay" min="60" max="3600" value="{{delay}}" required {% if not active %}disabled{% endif %}></label>
+        <button type="submit" {% if not active %}disabled{% endif %}>Simpan pengaturan</button>
+      </form>
+      <p class="muted">Hanya kontak yang sudah memberikan persetujuan. Batas 1.000 kontak per kampanye. Jeda minimum 60 detik.</p>
+      {% if active and goal and not goal_complete and review_state=='ready' %}<p>{{available}} kontak opt-in tersedia pada tarif ini. <a class="wd-action" href="{{url_for('blast_simulator',session_id=sid,tariff_id=tid,browse=1)}}">Pilih kontak impor</a></p>{% endif %}
+      {% if browse and active and goal and not goal_complete and review_state=='ready' %}
+        {% if contact_options %}<form method="get" action="{{url_for('blast_simulator')}}"><input type="hidden" name="session_id" value="{{sid}}"><input type="hidden" name="tariff_id" value="{{tid}}"><label>Kontak opt-in sesuai tarif<select name="pick" required><option value="" selected>Pilih satu kontak</option>{% for opt in contact_options %}<option value="{{opt.choice}}">{{opt.label}}</option>{% endfor %}</select></label><button type="submit">Tinjau kontak</button></form><p class="muted">Maksimal 10 pilihan tersamar. Nomor lengkap muncul setelah kontak dipilih.</p>{% else %}<p class="muted">Tidak ada kontak opt-in yang tersedia untuk kampanye ini.</p>{% endif %}
+      {% endif %}
+      {% if active and not goal_complete and review_state=='ready' %}
+        <form method="post" id="review-send"><input type="hidden" name="csrf_token" value="{{csrf_token()}}"><input type="hidden" name="review_token" value="{{token}}"><input type="hidden" name="send_delay" value="{{delay}}">
+          {% if selection %}<p><strong>{{'Kontak pilihan sendiri' if selection_origin=='picker' else 'Kontak pilihan Superadmin'}}</strong></p><p>{{selection.name}} · {{selection.phone}}</p><p class="muted">Kontak dari database impor. Periksa sebelum menekan SEND.</p>{% else %}<label>Nomor WhatsApp tujuan<input type="tel" name="recipient_phone" required maxlength="17" placeholder="+628xxxxxxxxxx" autocomplete="off"></label><p class="muted">Pilih kontak impor setelah menyimpan pengaturan, atau masukkan satu nomor opt-in.</p>{% endif %}
+          <p id="send-cooldown" data-seconds="{{remaining}}" class="muted">{% if remaining %}Tunggu {{remaining}} detik sebelum mengirim berikutnya.{% endif %}</p><label><input type="checkbox" name="confirm_recipient" value="yes" required> Saya sudah meninjau pesan dan penerima ini serta memiliki persetujuan untuk mengirim.</label>
+        </form>
+      {% elif goal_complete %}<p class="ok">Target pengajuan sudah tercapai.</p>{% elif review_state!='ready' %}<p class="warn">{{'Review dijeda.' if review_state=='paused' else 'Review dihentikan.'}} Klik LANJUT untuk kembali meninjau satu kontak.</p>{% endif %}
+      <form method="post" id="review-control" action="{{url_for('blast_simulator',session_id=sid,tariff_id=tid)}}"><input type="hidden" name="csrf_token" value="{{csrf_token()}}"></form>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:10px"><button id="blast-send" type="submit" form="review-send" {% if not active or remaining or goal_complete or review_state!='ready' %}disabled{% endif %}>SEND</button><button type="submit" form="review-control" name="review_action" value="{{'pause' if review_state=='ready' else 'resume'}}" {% if not active %}disabled{% endif %}>{{'PAUSE' if review_state=='ready' else 'LANJUT'}}</button><button type="submit" form="review-control" name="review_action" value="stop" {% if not active or review_state=='stopped' %}disabled{% endif %}>STOP</button></div>
+    </div>
+    <div class="card"><h3>Progres campaign</h3><p>{{'Dijeda' if review_state=='paused' else ('Dihentikan' if review_state=='stopped' else ('Target tercapai' if goal_complete else 'Siap'))}} · {{'Belum ada pengiriman.' if not progress.reserved else 'Pengajuan tercatat.'}}</p><progress value="{{progress.submitted}}" max="{{goal.target_count if goal else ([1,progress.reserved]|max)}}" style="width:100%;height:8px;accent-color:#e5ae43"></progress><p>{{progress.submitted}} / {{goal.target_count if goal else 0}} diajukan{% if progress.pending %} · {{progress.pending}} sedang dicek/belum pasti{% endif %}</p><p class="muted">SEND hanya satu penerima per konfirmasi. PAUSE dan STOP berlaku pada review di sesi browser ini; pesan yang sudah diajukan tidak dibatalkan. Riwayat tetap tersimpan dan saldo mengikuti ACK_SERVER.</p></div>
+    <script>(()=>{const form=document.getElementById('review-send');if(!form)return;const send=document.getElementById('blast-send'),notice=document.getElementById('send-cooldown');let remaining=Number(notice.dataset.seconds)||0;let submitting=false;const draw=()=>{notice.textContent=remaining>0?'Tunggu '+remaining+' detik sebelum kirim berikutnya.':'';send.disabled=submitting||remaining>0;};draw();if(remaining>0){const end=Date.now()+remaining*1000;const tick=setInterval(()=>{remaining=Math.max(0,Math.ceil((end-Date.now())/1000));draw();if(!remaining)clearInterval(tick);},250);}form.addEventListener('submit',e=>{if(submitting||remaining>0){e.preventDefault();return}submitting=true;send.disabled=true;send.textContent='Mengirim...';});})();</script>''',sid=sid,tid=tid,active=active,token=token,delay=delay,remaining=remaining,selection=selection,selection_origin=selection_origin,goal=goal,progress=progress,goal_complete=goal_complete,browse=browse,contact_options=contact_options,available=available,review_state=review_state)
 
 
 # Separate, admin-only connectivity pilot. No production sessions or credentials are transferred.
