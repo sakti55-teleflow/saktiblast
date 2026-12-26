@@ -10,7 +10,7 @@ COPY <<'PY' /app/pilot.py
 import os, secrets, hmac, json, io, base64, subprocess, urllib.request, urllib.error, signal, hashlib, threading, time
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from flask import Flask, request, render_template_string, Response, abort, redirect
-from waitress import serve
+from waitress import create_server
 import qrcode
 
 # Single owner-controlled test session. Encrypted backup uses a scoped relay; no direct database credentials.
@@ -39,13 +39,13 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
-def call(method, path, body=None):
+def call(method, path, body=None, timeout=8):
     if (method,path) not in ALLOWED:
         raise ValueError('Unsupported pilot operation')
     payload = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(BASE+path, data=payload, method=method, headers={'Authorization':'Bearer '+TOKEN,'Content-Type':'application/json'})
     try:
-        with opener.open(req, timeout=8) as res:
+        with opener.open(req, timeout=timeout) as res:
             try: data = json.loads(res.read(65536))
             except (ValueError, UnicodeError): data = {}
             return res.status, data if isinstance(data,dict) else {}
@@ -124,15 +124,19 @@ def require_operator():
 
 @app.get('/health')
 def health():
-    status,_ = call('GET','/health')
-    return {'ok':status==200,'mode':'isolated-qr-pilot','storage_ready':storage_ready(),'self_test_enabled':True}, 200 if status==200 else 503
+    # Keep the public probe bounded; a slow storage relay must not block Render health checks.
+    status,_ = call('GET','/health',timeout=1.25)
+    cached_storage = STORAGE_CACHE[1] if STORAGE_CACHE[0] and time.monotonic()-STORAGE_CACHE[0]<45 else None
+    return {'ok':status==200,'mode':'isolated-qr-pilot','storage_ready':cached_storage,'self_test_enabled':True}, 200 if status==200 else 503
 
 @app.get('/')
 def index():
+    global STORAGE_CACHE
     code,data = call('GET',SESSION+'/status')
     state = str(data.get('status','not_started' if code==404 else 'unavailable'))[:80]
     sc,_,sr=storage('HEAD')
     ready=sr and sc in (200,404)
+    STORAGE_CACHE=(time.monotonic(),ready)
     saved=ready and sc==200
     messages={'saved':'Cadangan terenkripsi tersimpan. Pilih sambungkan bila koneksi terputus.','restored':'Cadangan telah dipulihkan; segarkan status untuk memeriksa koneksi.','failed':'Operasi gagal atau storage belum siap. Cadangan yang sudah tersimpan tidak dihapus.','invalid':'Cadangan tidak dapat divalidasi. Jangan gunakan kunci enkripsi yang berbeda.','busy':'Operasi lain sedang berlangsung.','use_restore':'Gunakan Pulihkan sesi setelah restart bila cadangan sudah ada.','test_ok':'Waxum menerima permintaan pesan uji. Periksa chat diri sendiri di WhatsApp.','test_not_ready':'Sesi akun uji belum terhubung atau identitas akun belum terverifikasi.','test_failed':'Permintaan uji gagal atau hasil belum pasti. Periksa chat diri sendiri; tidak ada pengiriman ulang otomatis.','test_done':'Uji sudah dicoba pada runtime ini.'}
     message=messages.get(request.args.get('result'),'')
@@ -239,12 +243,16 @@ if __name__=='__main__':
     os.makedirs('/tmp/waxum-pilot/sessions', exist_ok=True)
     # Generate internal credentials per process; do not share them or reuse production credentials.
     env={'PATH':os.environ.get('PATH','/usr/bin:/bin'),'HOME':'/tmp/waxum-pilot','PORT':'3451','SUPERADMIN_TOKEN':TOKEN,'JWT_SECRET':secrets.token_hex(48),'WHATSAPP_STORAGE_PATH':'/tmp/waxum-pilot/sessions','RUST_LOG':'error'}
+    # Bind the Render-facing port before launching the private upstream.
+    public_port=int(os.environ.get('PORT','10000'))
+    server=create_server(app,host='0.0.0.0',port=public_port,threads=4)
+    print(f'Pilot wrapper listening on 0.0.0.0:{public_port}',flush=True)
     child=subprocess.Popen(['/usr/local/bin/waxum'],cwd='/tmp/waxum-pilot',env=env)
     def stop(*_):
         child.terminate()
         raise SystemExit(0)
     signal.signal(signal.SIGTERM,stop)
-    serve(app,host='0.0.0.0',port=int(os.environ.get('PORT','10000')),threads=4)
+    server.run()
 PY
 USER 10001:10001
 EXPOSE 10000
