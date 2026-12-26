@@ -49,6 +49,7 @@ def init():
     'CREATE TABLE IF NOT EXISTS deliveries (id INTEGER PRIMARY KEY, contact_id INTEGER NOT NULL, sender_id INTEGER NOT NULL, message TEXT NOT NULL, status TEXT NOT NULL, fee INTEGER NOT NULL, created_at TEXT NOT NULL, provider_id TEXT)',
     'CREATE TABLE IF NOT EXISTS reviewed_send_requests (request_key TEXT PRIMARY KEY, user_id INTEGER NOT NULL, session_id INTEGER NOT NULL, contact_id INTEGER NOT NULL, campaign_id INTEGER NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE(campaign_id,contact_id))',
     'CREATE TABLE IF NOT EXISTS reviewed_send_limits (user_id INT PRIMARY KEY, next_allowed_at TEXT NOT NULL, request_key TEXT)',
+    'CREATE TABLE IF NOT EXISTS single_contact_review (selection_id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, contact_id INTEGER NOT NULL, tariff_id INTEGER NOT NULL, campaign_id INTEGER NOT NULL, review_id TEXT NOT NULL, selected_at TEXT NOT NULL)',
     'CREATE TABLE IF NOT EXISTS audit_logs (id INTEGER PRIMARY KEY, actor INTEGER, action TEXT NOT NULL, details TEXT, created_at TEXT NOT NULL)',
     'CREATE TABLE IF NOT EXISTS payout_accounts (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, method TEXT NOT NULL, provider TEXT NOT NULL, account_number TEXT NOT NULL, account_name TEXT NOT NULL, created_at TEXT NOT NULL)',
     'CREATE TABLE IF NOT EXISTS worker_earnings (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, amount INTEGER NOT NULL, note TEXT NOT NULL, created_at TEXT NOT NULL)',
@@ -917,7 +918,32 @@ def tariff():
     return page('''<h2>💎 Tarif Pesan & Kontak</h2><p class="section-lead">Setiap kontak berada di satu kategori tarif. Penghasilan mengikuti tarif yang dipilih dan baru dikreditkan setelah ACK_SERVER.</p>
     <div class="card"><h3>➕ Tambah Tarif Baru</h3><form method="post"><input type="hidden" name="action" value="add_tariff"><label>Nama Tarif<input name="name" placeholder="Contoh: Tarif Rp700" required></label><label>Upah per pesan (Rp)<input name="fee" type="number" min="0" max="1000000" value="700" required></label><button>Tambah Tarif</button></form></div>
     <div class="grid">{% for t in tariffs %}<div class="card tariff-card"><h3>✦ {{t.name}}</h3><h1 class="gold-text">Rp {{'{:,}'.format(t.fee).replace(',','.')}}</h1><p>{{t.contact_count}} kontak aktif</p><div class="campaign-assignment"><p><strong>Kampanye:</strong> {{t.campaign_title or 'Belum ditentukan'}}{% if t.campaign_status and t.campaign_status!='active' %} <span class="warn">(tidak aktif)</span>{% endif %}</p><form method="post"><input type="hidden" name="csrf_token" value="{{csrf_token()}}"><input type="hidden" name="action" value="assign_campaign"><input type="hidden" name="tariff_id" value="{{t.id}}"><label>Pilih 1 kampanye aktif<select name="campaign_id"><option value="">— Tidak ada —</option>{% for cm in campaign_choices %}<option value="{{cm.id}}" {% if t.campaign_id==cm.id %}selected{% endif %}>{{cm.title}}</option>{% endfor %}{% if t.campaign_id and t.campaign_status!='active' %}<option value="{{t.campaign_id}}" selected disabled>{{t.campaign_title}} (tidak aktif)</option>{% endif %}</select></label><button>Simpan Kampanye</button></form></div><details><summary>✏️ Edit Tarif</summary><form method="post"><input type="hidden" name="action" value="edit_tariff"><input type="hidden" name="tariff_id" value="{{t.id}}"><label>Nama<input name="name" value="{{t.name}}" required></label><label>Tarif (Rp)<input name="fee" type="number" min="0" max="1000000" value="{{t.fee}}" required></label><button>Simpan</button></form></details><details><summary>📦 Alokasi Database</summary><form method="post" action="{{url_for('database_pusat')}}"><input type="hidden" name="action" value="allocate"><input type="hidden" name="tariff_id" value="{{t.id}}"><label>Ambil jumlah kontak dari stok pusat<input name="count" type="number" min="1" step="1" required></label><button>Alokasikan</button></form><p><a href="{{url_for('database_pusat')}}">Buka Import Contact →</a></p></details><form method="post" onsubmit="return confirm('Hapus tarif ini?')"><input type="hidden" name="action" value="delete_tariff"><input type="hidden" name="tariff_id" value="{{t.id}}"><button class="danger-button">Hapus Tarif</button></form></div>{% endfor %}</div>
-    <div class="card"><h3>Daftar Kontak per Tarif</h3><table><tr><th>Nama</th><th>Nomor</th><th>Tarif</th><th>Persetujuan</th><th>Aksi</th></tr>{% for c in contacts %}<tr><td>{{c.name}}</td><td>{{c.phone}}</td><td>{{c.tariff_name or 'Belum dikategorikan'}}</td><td>{{'Opt-out' if c.opted_out else 'Opt-in'}}</td><td>{% if not c.opted_out %}<form method="post"><input type="hidden" name="action" value="optout"><input type="hidden" name="contact_id" value="{{c.id}}"><button>Opt-out</button></form>{% endif %}</td></tr>{% endfor %}</table></div>''',tariffs=tariffs,contacts=contacts,campaign_choices=campaign_choices)
+    <div class="card"><h3>Daftar Kontak per Tarif</h3><table><tr><th>Nama</th><th>Nomor</th><th>Tarif</th><th>Persetujuan</th><th>Aksi</th></tr>{% for c in contacts %}<tr><td>{{c.name}}</td><td>{{c.phone}}</td><td>{{c.tariff_name or 'Belum dikategorikan'}}</td><td>{{'Opt-out' if c.opted_out else 'Opt-in'}}</td><td>{% if c.opted_in and not c.opted_out and c.source and c.tariff_id %}<p><a href="{{url_for('admin_contact_review',contact_id=c.id)}}">Pilih untuk review</a></p>{% endif %}{% if not c.opted_out %}<form method="post"><input type="hidden" name="action" value="optout"><input type="hidden" name="contact_id" value="{{c.id}}"><button>Opt-out</button></form>{% endif %}</td></tr>{% endfor %}</table></div>''',tariffs=tariffs,contacts=contacts,campaign_choices=campaign_choices)
+
+@app.route('/admin/contact-review/<int:contact_id>',methods=['GET','POST'])
+@admin_only
+def admin_contact_review(contact_id):
+    contact=query("""SELECT c.id,c.name,c.phone,c.source,c.tariff_id,t.name AS tariff_name,t.campaign_id
+        FROM contacts c JOIN tariffs t ON t.id=c.tariff_id JOIN campaigns cm ON cm.id=t.campaign_id
+        WHERE c.id=? AND c.opted_in=1 AND c.opted_out=0 AND t.active=1 AND cm.status='active'""",(contact_id,),True)
+    if not contact or not str(contact.get('source') or '').strip():
+        flash('Kontak belum memenuhi syarat opt-in dan kampanye aktif.');return redirect(url_for('tariff'))
+    if request.method=='POST':
+        verify_csrf()
+        try:worker_id=int(request.form.get('worker_id','0'))
+        except (TypeError,ValueError):worker_id=0
+        worker=query("SELECT u.id FROM users u JOIN senders s ON s.user_id=u.id WHERE u.id=? AND u.role='worker' AND s.consent=1",(worker_id,),True)
+        if not worker or request.form.get('confirm_review')!='yes':
+            flash('Pilih satu mitra dengan izin aktif dan konfirmasi kontak.');return redirect(url_for('admin_contact_review',contact_id=contact_id))
+        if query("SELECT request_key FROM reviewed_send_requests WHERE campaign_id=? AND contact_id=? AND status<>'rejected'",(contact['campaign_id'],contact_id),True):
+            flash('Kontak ini sudah memiliki pengajuan pada kampanye tersebut.');return redirect(url_for('tariff'))
+        query("""INSERT INTO single_contact_review (selection_id,user_id,contact_id,tariff_id,campaign_id,review_id,selected_at)
+            VALUES (?,?,?,?,?,?,?) ON CONFLICT (selection_id) DO UPDATE SET user_id=excluded.user_id,contact_id=excluded.contact_id,
+            tariff_id=excluded.tariff_id,campaign_id=excluded.campaign_id,review_id=excluded.review_id,selected_at=excluded.selected_at""",('manual-single',worker_id,contact_id,contact['tariff_id'],contact['campaign_id'],secrets.token_urlsafe(24),now()))
+        audit('single_contact_review_selected',f'contact={contact_id},worker={worker_id}')
+        flash('Satu kontak tersedia untuk ditinjau mitra. Belum ada pesan dikirim.');return redirect(url_for('tariff'))
+    workers=query("SELECT u.id,u.username FROM users u JOIN senders s ON s.user_id=u.id WHERE u.role='worker' AND s.consent=1 ORDER BY u.username")
+    return page('''<p><a href="{{url_for('tariff')}}">← Tarif Pesan & Kontak</a></p><h2>Konfirmasi satu kontak impor</h2><div class="card"><p><strong>{{contact.name}}</strong> · {{contact.phone}}</p><p>Tarif: {{contact.tariff_name}} · Bukti izin: {{contact.source}}</p><p>Hanya satu pilihan tersedia pada satu waktu. Pilihan baru mengganti pilihan yang menunggu, tanpa menghapus kontak atau riwayat. Tidak ada pengiriman otomatis.</p><form method="post"><input type="hidden" name="csrf_token" value="{{csrf_token()}}"><label>Pilih satu mitra<select name="worker_id" required><option value="">Pilih mitra</option>{% for worker in workers %}<option value="{{worker.id}}">{{worker.username}}</option>{% endfor %}</select></label><label><input type="checkbox" name="confirm_review" value="yes" required> Saya telah memeriksa izin penerima dan menyetujui review untuk satu kontak ini.</label><button {% if not workers %}disabled{% endif %}>Pilih untuk review</button></form></div>''',contact=contact,workers=workers)
 
 @app.route('/deliveries',methods=['GET','POST'])
 @admin_only
@@ -1328,10 +1354,17 @@ def blast_simulator():
     from datetime import timedelta
     def back():return redirect(url_for('blast_simulator',session_id=sid,tariff_id=tid))
     def until(seconds):return (datetime.now(timezone.utc)+timedelta(seconds=seconds)).isoformat(timespec='seconds')
+    def selected_contact():
+        if not active:return None
+        return query("""SELECT r.review_id,c.id,c.name,c.phone FROM single_contact_review r JOIN contacts c ON c.id=r.contact_id
+            WHERE r.selection_id=? AND r.user_id=? AND r.tariff_id=? AND r.campaign_id=? AND c.tariff_id=r.tariff_id
+            AND c.opted_in=1 AND c.opted_out=0 AND TRIM(COALESCE(c.source,''))<>''
+            AND NOT EXISTS (SELECT 1 FROM reviewed_send_requests sr WHERE sr.contact_id=c.id AND sr.campaign_id=r.campaign_id AND sr.status<>'rejected')""",('manual-single',uid,tid,active['campaign_id']),True)
+    selection=selected_contact()
     def review_key(token):
         if not active or not isinstance(active.get('message'),str):return None
         fingerprint=hmac.new(token.encode(),active['message'].encode(),'sha256').hexdigest()
-        return [token,sid,tid,int(active['campaign_id']),int(active['fee']),fingerprint]
+        return [token,sid,tid,int(active['campaign_id']),int(active['fee']),fingerprint,selection['review_id'] if selection else None,selection['id'] if selection else None]
     if request.method=='POST':
         verify_csrf()
         token=request.form.get('review_token','')
@@ -1348,7 +1381,7 @@ def blast_simulator():
         message=active['message']
         if not message.strip() or len(message)>2000:
             flash('Isi pesan kosong atau terlalu panjang. Hubungi Superadmin.');return back()
-        phone=request.form.get('recipient_phone','').strip()
+        phone=selection['phone'] if selection else request.form.get('recipient_phone','').strip()
         if not re.fullmatch(r'\+?[0-9]{8,16}',phone):
             flash('Masukkan satu nomor internasional yang valid.');return back()
         digits=phone.lstrip('+')
@@ -1356,6 +1389,8 @@ def blast_simulator():
         if len(matches)!=1 or matches[0]['opted_in']!=1 or matches[0]['opted_out'] or not str(matches[0].get('source') or '').strip() or matches[0]['tariff_id']!=tid:
             flash('Nomor tujuan belum memenuhi persyaratan izin dan tarif ini.');return back()
         contact=matches[0]
+        if selection and contact['id']!=selection['id']:
+            flash('Kontak review telah berubah. Tinjau kembali.');return back()
         state=gateway('GET',f'/session/{sid}',allow_error=True)
         if not isinstance(state,dict) or state.get('status')!='ready':
             flash('WhatsApp belum berstatus ready. Hubungkan kembali sebelum mengirim.');return back()
@@ -1389,6 +1424,9 @@ def blast_simulator():
             current_owner=query('SELECT consent FROM senders WHERE user_id=?',(uid,),True)
             current_contact=query('SELECT opted_in,opted_out,source,tariff_id FROM contacts WHERE id=? AND phone=?',(contact['id'],contact['phone']),True)
             current_campaign=query("SELECT cmp.id AS campaign_id,cmp.message,t.fee FROM tariffs t JOIN campaigns cmp ON cmp.id=t.campaign_id WHERE t.id=? AND t.active=1 AND cmp.status='active'",(tid,),True)
+            current_selection=query('SELECT review_id,user_id,contact_id,tariff_id,campaign_id FROM single_contact_review WHERE selection_id=?',('manual-single',),True) if selection else None
+            if selection and (not current_selection or current_selection['review_id']!=selection['review_id'] or current_selection['user_id']!=uid or current_selection['contact_id']!=contact['id'] or current_selection['tariff_id']!=tid or current_selection['campaign_id']!=active['campaign_id']):
+                settle('rejected');flash('Pilihan admin berubah. Tinjau kembali.');return back()
             if not current_owner or not current_owner['consent'] or not owned_wa_session(uid,sid) or current_campaign!=active or not current_contact or current_contact['opted_in']!=1 or current_contact['opted_out'] or not str(current_contact.get('source') or '').strip() or current_contact['tariff_id']!=tid:
                 settle('rejected');flash('Izin, tujuan, atau kampanye berubah. Tinjau kembali.');return back()
         except Exception:
@@ -1431,9 +1469,9 @@ def blast_simulator():
     return page('''<p><a href="{{url_for('sender')}}">← Kembali ke Sender Saya</a></p><h2>Pengiriman WA</h2><p class="section-lead">Tinjau pesan dan nomor tujuan sebelum mengirim satu pesan.</p>
     <div class="card"><h3>Sender aktif</h3><p>WhatsApp Session: <strong>{{sid}}</strong> · <span class="ok">Izin aktif</span></p></div>
     <div class="card"><h3>Tinjau isi pesan</h3>{% if active %}<div class="message-preview" style="white-space:pre-wrap;padding:14px;border:1px solid var(--line,#444);border-radius:10px">{{active.message}}</div>{% else %}<p class="warn">Tarif belum siap. Pilih tarif yang memiliki kampanye aktif atau hubungi Superadmin.</p>{% endif %}</div>
-    <div class="card"><h3>Pengiriman satu kontak</h3>{% if active %}<form method="post" id="review-send"><input type="hidden" name="csrf_token" value="{{csrf_token()}}"><input type="hidden" name="review_token" value="{{token}}"><label>Nomor WhatsApp tujuan<input type="tel" name="recipient_phone" required maxlength="17" placeholder="+628xxxxxxxxxx" autocomplete="off"></label><p class="muted">Nomor harus sudah opt-in pada tarif ini. Daftar kontak tidak dibuka kepada mitra.</p><label>Jeda minimum setelah kirim (detik)<input type="number" name="send_delay" required min="60" max="3600" value="{{delay}}"></label><p id="send-cooldown" data-seconds="{{remaining}}" class="muted">{% if remaining %}Tunggu {{remaining}} detik sebelum kirim berikutnya.{% endif %}</p><label><input type="checkbox" name="confirm_recipient" value="yes" required> Saya berwenang memakai sesi ini, telah meninjau isi pesan, dan penerima telah setuju menerima pesan ini.</label><button id="blast-send" type="submit" {% if remaining %}disabled{% endif %}>SEND</button></form>{% else %}<button id="blast-send" type="button" disabled>SEND</button>{% endif %}</div>
+    <div class="card"><h3>Pengiriman satu kontak</h3>{% if active %}<form method="post" id="review-send"><input type="hidden" name="csrf_token" value="{{csrf_token()}}"><input type="hidden" name="review_token" value="{{token}}">{% if selection %}<p><strong>Kontak pilihan Superadmin</strong></p><p>{{selection.name}} · {{selection.phone}}</p><p class="muted">Kontak dari database impor. Periksa sebelum menekan SEND. Kontak berikutnya tidak dipilih otomatis.</p>{% else %}<label>Nomor WhatsApp tujuan<input type="tel" name="recipient_phone" required maxlength="17" placeholder="+628xxxxxxxxxx" autocomplete="off"></label><p class="muted">Belum ada kontak dipilih Superadmin. Nomor manual harus sudah opt-in pada tarif ini.</p>{% endif %}<label>Jeda minimum setelah kirim (detik)<input type="number" name="send_delay" required min="60" max="3600" value="{{delay}}"></label><p id="send-cooldown" data-seconds="{{remaining}}" class="muted">{% if remaining %}Tunggu {{remaining}} detik sebelum kirim berikutnya.{% endif %}</p><label><input type="checkbox" name="confirm_recipient" value="yes" required> Saya berwenang memakai sesi ini, telah meninjau isi pesan, dan penerima telah setuju menerima pesan ini.</label><button id="blast-send" type="submit" {% if remaining %}disabled{% endif %}>SEND</button></form>{% else %}<button id="blast-send" type="button" disabled>SEND</button>{% endif %}</div>
     <div class="card"><h3>Status pengiriman</h3><p class="muted">Satu penerima per klik. Status diajukan tidak berarti pesan diterima; saldo mengikuti ACK_SERVER.</p></div>
-    <script>(()=>{const form=document.getElementById('review-send');if(!form)return;const send=document.getElementById('blast-send'),notice=document.getElementById('send-cooldown');let remaining=Number(notice.dataset.seconds)||0;let submitting=false;const draw=()=>{notice.textContent=remaining>0?'Tunggu '+remaining+' detik sebelum kirim berikutnya.':'';send.disabled=submitting||remaining>0;};draw();if(remaining>0){const end=Date.now()+remaining*1000;const tick=setInterval(()=>{remaining=Math.max(0,Math.ceil((end-Date.now())/1000));draw();if(!remaining)clearInterval(tick);},250);}form.addEventListener('submit',e=>{if(submitting||remaining>0){e.preventDefault();return}submitting=true;send.disabled=true;send.textContent='Mengirim...';});})();</script>''',sid=sid,active=active,token=token,delay=delay,remaining=remaining)
+    <script>(()=>{const form=document.getElementById('review-send');if(!form)return;const send=document.getElementById('blast-send'),notice=document.getElementById('send-cooldown');let remaining=Number(notice.dataset.seconds)||0;let submitting=false;const draw=()=>{notice.textContent=remaining>0?'Tunggu '+remaining+' detik sebelum kirim berikutnya.':'';send.disabled=submitting||remaining>0;};draw();if(remaining>0){const end=Date.now()+remaining*1000;const tick=setInterval(()=>{remaining=Math.max(0,Math.ceil((end-Date.now())/1000));draw();if(!remaining)clearInterval(tick);},250);}form.addEventListener('submit',e=>{if(submitting||remaining>0){e.preventDefault();return}submitting=true;send.disabled=true;send.textContent='Mengirim...';});})();</script>''',sid=sid,active=active,token=token,delay=delay,remaining=remaining,selection=selection)
 
 
 # Separate, admin-only connectivity pilot. No production sessions or credentials are transferred.
