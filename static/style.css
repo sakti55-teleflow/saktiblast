@@ -322,10 +322,35 @@ a.worker-brand {
   .login-emblem { width: min(100%, 192px); }
 }
 
-/* Knock out black pixels before compositing the logo, independently of the card backdrop. */
-a.brand::before,
-a.worker-brand::before,
-.login-emblem::before {
-  mix-blend-mode: normal;
-  filter: url("/static/skblast-logo-alpha.svg#knockout");
+/* User-selected animated background, independent of layout and business logic. */
+html { background-color: #080809; }
+body { background: #080809 !important; }
+body::before { background: none !important; opacity: 0; }
+.ambient, .sparkles { display: none; }
+.royal-art {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: -1;
+  display: block;
+  background-color: #080809;
+  background-image:
+    linear-gradient(90deg, rgba(5,5,8,.32), rgba(5,5,8,.52) 58%, rgba(5,5,8,.60)),
+    url("/static/skblast-motion.webp");
+  background-size: cover, cover;
+  background-position: center, center;
+  background-repeat: no-repeat, no-repeat;
+}
+@media (max-width: 760px) {
+  .royal-art {
+    background-image:
+      linear-gradient(rgba(5,5,8,.46), rgba(5,5,8,.60)),
+      url("/static/skblast-motion.webp");
+    background-position: center, 35% center;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .royal-art {
+    background: radial-gradient(ellipse at 25% 35%, #2d1012, #080809 70%);
+  }
 }
