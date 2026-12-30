@@ -272,6 +272,68 @@ app.get('/session/:id', (req, res) => {
   }
 });
 
+// Kirim kode pairing WhatsApp untuk tautan perangkat (alt device linking).
+app.post('/pair/:id', async (req, res) => {
+  try {
+    const id = String(req.params.id);
+    const phone = String((req.body || {}).phone_number || '').replace(/\D/g, '');
+    if (!/^\d{8,16}$/.test(phone)) {
+      return res.status(400).json({ error: 'invalid_phone' });
+    }
+
+    const state = getClient(id);
+    if (state.status === 'ready') {
+      return res.json({ status: 'ready' });
+    }
+
+    if (!state.started && Date.now() >= state.retryAfter) {
+      state.status = 'queued';
+      initializeQueue.push(id);
+      drainQueue();
+    }
+
+    const deadline = Date.now() + 20000;
+    while (Date.now() < deadline) {
+      if (state.status === 'ready') {
+        return res.json({ status: 'ready' });
+      }
+      if (state.status === 'error' || state.status === 'auth_failed') {
+        return res.status(502).json({
+          error: 'pair_failed',
+          message: state.error || 'Gateway initialization failed'
+        });
+      }
+
+      if (state.client && (
+        state.status === 'scan_required' ||
+        state.status === 'authenticated' ||
+        state.status === 'initializing'
+      )) {
+        try {
+          const code = await state.client.requestPairingCode(phone, true, 180000);
+          if (code) {
+            return res.json({ status: 'pair_code_ready', code, timeout_seconds: 60 });
+          }
+        } catch (err) {
+          if (state.status === 'error' || state.status === 'auth_failed') {
+            return res.status(502).json({
+              error: 'pair_failed',
+              message: String(err.message).slice(0, 180)
+            });
+          }
+          // Belum siap; ulangi pada tick berikutnya.
+        }
+      }
+
+      await new Promise(resolve => setTimeout(resolve, 1000));
+    }
+
+    return res.status(504).json({ error: 'pair_timeout', message: 'Gateway belum siap. Coba lagi.' });
+  } catch (err) {
+    return res.status(502).json({ error: 'pair_failed', message: String(err.message).slice(0, 180) });
+  }
+});
+
 // Putuskan koneksi WhatsApp.
 app.post('/disconnect/:id', async (req, res) => {
   const id = String(req.params.id);
