@@ -511,3 +511,33 @@ a.brand::before, a.worker-brand::before, .login-emblem::before {
   filter: url("/static/skblast-logo-alpha.svg#knockout");
   pointer-events: none;
 }
+
+/* Full-resolution transparent brand assets: avoid rasterizing an SVG filter
+   at each small display size, and avoid scaling or clipping the old emblem. */
+a.brand::before,
+a.worker-brand::before,
+.login-emblem::before,
+.welcome-orb::before {
+  filter: none;
+  mix-blend-mode: normal;
+  background-repeat: no-repeat;
+  background-position: center;
+  background-size: contain;
+}
+a.brand::before,
+a.worker-brand::before {
+  background-image: url("/static/skblast-logo-hd.png");
+}
+.login-emblem::before {
+  background-image: url("/static/skblast-login-hd.png");
+}
+.welcome-orb::before {
+  background-image: url("/static/skblast-shield-hd.png");
+}
+@media (min-width: 981px) {
+  .sidebar-collapsed .sidebar-heading a.brand::before {
+    background-image: url("/static/skblast-shield-hd.png");
+    background-position: center;
+    background-size: 90% auto;
+  }
+}
