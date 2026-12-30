@@ -492,9 +492,10 @@ def sender():
 <div class="card device-slot" id="wa-{{item.id}}">
 <small class="device-slot-label">Slot {{loop.index}}</small>
 <h3>{{'Blast Sekarang' if (item.label or '')|trim|lower=='tester' else item.label}}</h3><p>Nomor: {{item.phone or 'Belum diisi'}}</p>
-<p>Status: <strong id="wa-status-{{item.id}}">{{'Belum diperiksa' if owner.consent else 'Izin nonaktif'}}</strong></p>
+<p>Status: <strong id="wa-status-{{item.id}}" role="status" aria-live="polite">{{'Belum diperiksa' if owner.consent else 'Izin nonaktif'}}</strong></p>
 {% if owner.consent %}
 <div id="wa-qr-{{item.id}}"></div>
+<p id="wa-hint-{{item.id}}" class="muted" aria-live="polite" style="font-size:12px;margin:8px 0">Tekan Hubungkan satu kali, lalu tunggu hasil dari gateway. Jangan hapus sesi jika koneksi lambat.</p>
 <button type="button" class="wa-connect-btn" data-session-id="{{item.id}}">Hubungkan / Scan QR</button>
 <div id="wa-tools-{{item.id}}" hidden style="margin-top:16px">
   <h4>Pengaturan pengiriman</h4>
@@ -528,14 +529,16 @@ let waTimer=null;
 let waBusy=false;
 let waDelay=10000;
 async function connectWA(id){
+  if(waBusy)return;
   const statusNow=document.getElementById('wa-status-'+id);
   const qrNow=document.getElementById('wa-qr-'+id);
   if(statusNow)statusNow.textContent='Menghubungkan ke Gateway...';
   if(qrNow)qrNow.textContent='Meminta QR WhatsApp...';
+  const hintNow=document.getElementById('wa-hint-'+id);
+  if(hintNow)hintNow.textContent='Gateway sedang memulai koneksi. Tunggu hasilnya; jangan tekan tombol berulang.';
   if(activeWA!==id){
     clearTimeout(waTimer);waTimer=null;activeWA=id;waDelay=10000;
   }
-  if(waBusy)return;
   await pollWA(id,true);
 }
 async function pollWA(id,start=false){
@@ -543,6 +546,9 @@ async function pollWA(id,start=false){
   waBusy=true;
   const status=document.getElementById('wa-status-'+id);
   const box=document.getElementById('wa-qr-'+id);
+  const hint=document.getElementById('wa-hint-'+id);
+  const button=document.querySelector('.wa-connect-btn[data-session-id="'+id+'"]');
+  if(button){button.disabled=true;button.setAttribute('aria-busy','true');}
   try{
     const url='/sender/live/'+id+(start?'?start=1':'');
     const r=await fetch(url,{cache:'no-store',credentials:'same-origin',headers:{'Accept':'application/json'}});
@@ -550,7 +556,21 @@ async function pollWA(id,start=false){
     let d={};
     try{d=raw?JSON.parse(raw):{}}catch(parseError){throw new Error('Respons server bukan JSON (HTTP '+r.status+')')}
     if(!r.ok && !d.status)d.status='http_error_'+r.status;
-    if(status)status.textContent=d.status||'unknown';
+    if(status){
+      const labels={initializing:'Memuat WhatsApp Web...',starting:'Memulai koneksi...',connecting:'Menghubungkan...',scan_required:'QR siap dipindai',ready:'ready · Terhubung',error:'Inisialisasi gagal',initialization_failed:'Inisialisasi gagal',auth_failed:'Autentikasi gagal',unavailable:'Gateway tidak tersedia',gateway_unconfigured:'Gateway belum dikonfigurasi',rate_limited:'Permintaan dibatasi'};
+      status.textContent=labels[d.status]||d.status||'Belum diketahui';
+    }
+    if(hint){
+      const err=String(d.error||'');
+      if(/timeout|30000ms|waiting failed/i.test(err))hint.textContent='WhatsApp Web belum siap dalam batas waktu. Jangan hapus sesi; hubungi admin jika terus berulang.';
+      else if(/ENOENT|RemoteAuth/i.test(err))hint.textContent='Ada masalah backup atau pemulihan sesi. Jangan hapus sesi; hubungi admin.';
+      else if(d.status==='ready')hint.textContent='Perangkat sudah terhubung.';
+      else if(d.qr)hint.textContent='QR tersedia. Pindai melalui menu Perangkat tertaut di WhatsApp milikmu.';
+      else if(r.status===429||d.status==='rate_limited')hint.textContent='Permintaan sedang dibatasi. Tunggu sebelum mencoba lagi.';
+      else if(d.status==='error'||d.status==='auth_failed'||d.status==='initialization_failed')hint.textContent='Koneksi belum berhasil. Periksa status gateway atau hubungi admin.';
+      else if(!r.ok||d.status==='unavailable'||d.status==='gateway_unconfigured')hint.textContent='Gateway belum dapat merespons. Tidak perlu menghapus sesi.';
+      else hint.textContent='QR belum tersedia. Tunggu proses inisialisasi gateway.';
+    }
     const tools=document.getElementById('wa-tools-'+id);
     if(tools)tools.hidden=d.status!=='ready';
     box.replaceChildren();
@@ -566,8 +586,10 @@ async function pollWA(id,start=false){
     const tools=document.getElementById('wa-tools-'+id);if(tools)tools.hidden=true;
     if(status)status.textContent='Gateway sementara tidak tersedia';
     if(box)box.textContent='Koneksi gagal: '+(e&&e.message?e.message:'periksa URL Gateway dan secret');
+    if(hint)hint.textContent='Gateway belum dapat merespons. Jangan hapus sesi; hubungi admin jika berulang.';
     waDelay=Math.min(120000,Math.max(30000,waDelay*2));
   }finally{
+    if(button){button.disabled=false;button.removeAttribute('aria-busy');}
     waBusy=false;
     if(activeWA===id){clearTimeout(waTimer);waTimer=setTimeout(()=>pollWA(id,false),waDelay)}
   }
