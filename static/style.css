@@ -321,3 +321,11 @@ a.worker-brand {
   .guest nav a.brand { height: 43px; }
   .login-emblem { width: min(100%, 192px); }
 }
+
+/* Knock out black pixels before compositing the logo, independently of the card backdrop. */
+a.brand::before,
+a.worker-brand::before,
+.login-emblem::before {
+  mix-blend-mode: normal;
+  filter: url("/static/skblast-logo-alpha.svg#knockout");
+}
