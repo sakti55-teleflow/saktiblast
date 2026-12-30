@@ -4,7 +4,7 @@ services:
     runtime: python
     plan: starter
     buildCommand: pip install -r requirements.txt
-    startCommand: ./start-web.sh
+    startCommand: bash start-web.sh
     envVars:
       - key: SECRET_KEY
         generateValue: true
