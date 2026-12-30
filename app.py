@@ -879,7 +879,7 @@ document.querySelectorAll('.wa-pair-form').forEach(form=>{
         $('wa-modal-qr-block').hidden=false;
         $('wa-modal-connect-title').textContent='Siapkan koneksi';
         $('wa-modal-method-note').textContent='Scan QR memakai kamera WhatsApp. Buka WhatsApp → Perangkat tertaut → Layar baru/Scan QR, lalu arahkan kamera ke layar ini.';
-        setTimeout(()=>modalStartQr(true),300);
+        modalStartQr(true);
       }
     }catch(err){
       const errEl=$('wa-modal-error'); errEl.textContent='Gateway tidak tersedia. Coba lagi.'; errEl.hidden=false;
@@ -887,11 +887,12 @@ document.querySelectorAll('.wa-pair-form').forEach(form=>{
       if(btn){btn.disabled=false;btn.textContent='Buat perangkat'}
     }
   });
+  let qrStartedAt=0;
   async function modalStartQr(start){
     if(!modalId) return;
     const hint=$('wa-modal-hint');
     const box=$('wa-modal-qr');
-    if(start){ if(hint)hint.textContent='Menghubungkan ke Gateway...'; if(box)box.textContent='Meminta QR WhatsApp...'; }
+    if(start){ qrStartedAt=Date.now(); if(hint)hint.textContent='Menghubungkan ke WhatsApp...'; if(box)box.textContent='Meminta QR WhatsApp...'; }
     try{
       const r=await fetch('/sender/live/'+modalId+(start?'?start=1':''),{cache:'no-store',credentials:'same-origin',headers:{'Accept':'application/json'}});
       const d=await r.json().catch(()=>({}));
@@ -910,9 +911,10 @@ document.querySelectorAll('.wa-pair-form').forEach(form=>{
         }
         if(hint)hint.textContent='QR siap dipindai. Arahkan kamera WhatsApp ke layar ini.';
       } else if(hint){
-        hint.textContent=d.status==='initializing'?'Menyiapkan koneksi...':(d.error||'Menunggu gateway...');
+        const s=Math.round((Date.now()-qrStartedAt)/1000);
+        hint.textContent=d.status==='initializing'?'Menyiapkan koneksi... ('+s+'s)':(d.error||'Menunggu gateway... ('+s+'s)');
       }
-      modalTimer=setTimeout(()=>modalStartQr(false),3000);
+      modalTimer=setTimeout(()=>modalStartQr(false),2000);
     }catch(e){
       if(hint)hint.textContent='Gateway sementara tidak tersedia. Coba lagi.';
       modalTimer=setTimeout(()=>modalStartQr(false),5000);
