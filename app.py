@@ -1660,6 +1660,7 @@ def auto_blast():
         <button {% if not sessions or not tariffs %}disabled{% endif %}>Start Blast</button>
       </form>
       <p class="muted">Default: 50 kontak, jeda 60 detik, semua kontak yang memenuhi syarat (opt-in, belum opt-out, ada sumber izin), lanjut ke kontak berikutnya jika ada yang gagal. Target dihitung dari pesan yang diterima gateway (submitted), bukan ACK_SERVER.</p>
+      <p class="muted">Kalau status setelah Start masih menunggu/queued, worker auto blast belum berjalan di Render — jalankan sebagai Background Worker dengan start command <code>python worker_auto_blast.py</code>.</p>
     </div>
     <div class="card"><h3>Catatan</h3><ul class="muted"><li>Kirim satu per satu lewat <code>/send</code> pada gateway yang sudah ada.</li><li>Jika gateway memberi hasil tidak pasti (timeout/5xx), run akan dijeda untuk mencegah kirim ganda; pesan yang jelas ditolak dilaporkan dan dilanjutkan.</li><li>PAUSE/LANJUT/STOP bisa dikendalikan di halaman run.</li><li>Saldo/penghasilan dihitung setelah ACK_SERVER, seperti pesan manual.</li></ul></div>
     <p><a href="{{url_for('sender')}}">← Kembali ke Sender Saya</a></p>''',sessions=sessions,tariffs=tariffs)
