@@ -497,9 +497,25 @@ def sender():
 <h3>{{'Blast Sekarang' if (item.label or '')|trim|lower=='tester' else item.label}}</h3><p>Nomor: {{item.phone or 'Belum diisi'}}</p>
 <p>Status: <strong id="wa-status-{{item.id}}" role="status" aria-live="polite">{{'Belum diperiksa' if owner.consent else 'Izin nonaktif'}}</strong></p>
 {% if owner.consent %}
+<div class="wa-link-methods" role="group" aria-label="Metode tautan">
+  <button type="button" class="wa-method-btn is-active" data-wa-method="qr" data-session-id="{{item.id}}" aria-pressed="true">Scan QR</button>
+  <button type="button" class="wa-method-btn" data-wa-method="code" data-session-id="{{item.id}}" aria-pressed="false">Kode Pairing</button>
+</div>
+<p class="wa-method-note">Pilih cara menghubungkan. Scan QR memakai kamera WhatsApp; Kode Pairing memakai nomor HP yang aktif di WhatsApp/WhatsApp Business. Setelah tertaut, perangkat belum mengirim apa pun; blast baru berjalan setelah menekan Jalankan Blast. Nama/foto profil bisa diganti dan dikembalikan saat diputus. Berhenti kapan saja dengan Stop Blast.</p>
+<div id="wa-qr-block-{{item.id}}">
 <div id="wa-qr-{{item.id}}"></div>
 <p id="wa-hint-{{item.id}}" class="muted" aria-live="polite" style="font-size:12px;margin:8px 0">Tekan Hubungkan satu kali, lalu tunggu hasil dari gateway. Jangan hapus sesi jika koneksi lambat.</p>
 <button type="button" class="wa-connect-btn" data-session-id="{{item.id}}">Hubungkan / Scan QR</button>
+</div>
+<div id="wa-pair-{{item.id}}" hidden>
+  <form id="wa-pair-form-{{item.id}}" class="wa-pair-form" data-session-id="{{item.id}}">
+    <input type="hidden" name="csrf_token" value="{{csrf_token()}}">
+    <label>Nomor WhatsApp<input name="phone" value="{{item.phone or ''}}" required placeholder="+628xxxxxxxxxx"></label>
+    <button type="submit">Minta Kode Pairing</button>
+  </form>
+  <div id="wa-pair-code-{{item.id}}" class="wa-pair-code-box" hidden></div>
+  <p id="wa-pair-hint-{{item.id}}" class="muted">Masukkan kode pairing di WhatsApp → Perangkat tertaut → Lanjutkan, lalu tunggu status terhubung.</p>
+</div>
 <div id="wa-tools-{{item.id}}" hidden style="margin-top:16px">
   <h4>Pengaturan pengiriman</h4>
   <p class="muted">WhatsApp sudah terhubung. Setiap sesi memiliki pengaturan tersendiri.</p>
@@ -594,6 +610,100 @@ document.querySelectorAll('.wa-connect-btn').forEach(button=>{
     if(Number.isSafeInteger(id)&&id>0)connectWA(id);
   });
 });
+const pairStarted={};
+function setWAMethod(id, method){
+  const qrBlock=document.getElementById('wa-qr-block-'+id);
+  const pairBlock=document.getElementById('wa-pair-'+id);
+  const qrBtn=document.querySelector('.wa-method-btn[data-wa-method="qr"][data-session-id="'+id+'"]');
+  const codeBtn=document.querySelector('.wa-method-btn[data-wa-method="code"][data-session-id="'+id+'"]');
+  if(method==='qr'){
+    if(qrBlock)qrBlock.hidden=false;
+    if(pairBlock)pairBlock.hidden=true;
+    if(qrBtn){qrBtn.classList.add('is-active');qrBtn.setAttribute('aria-pressed','true')}
+    if(codeBtn){codeBtn.classList.remove('is-active');codeBtn.setAttribute('aria-pressed','false')}
+    if(activeWA===null && !waBusy) connectWA(id);
+  } else {
+    activeWA=null;
+    if(waTimer){clearTimeout(waTimer);waTimer=null}
+    if(qrBlock)qrBlock.hidden=true;
+    if(pairBlock)pairBlock.hidden=false;
+    if(qrBtn){qrBtn.classList.remove('is-active');qrBtn.setAttribute('aria-pressed','false')}
+    if(codeBtn){codeBtn.classList.add('is-active');codeBtn.setAttribute('aria-pressed','true')}
+  }
+}
+document.querySelectorAll('.wa-method-btn').forEach(btn=>btn.addEventListener('click',()=>setWAMethod(Number(btn.dataset.sessionId),btn.dataset.waMethod)));
+
+async function requestPairCode(id, form){
+  const status=document.getElementById('wa-status-'+id);
+  const codeBox=document.getElementById('wa-pair-code-'+id);
+  const hint=document.getElementById('wa-pair-hint-'+id);
+  const btn=form.querySelector('button[type=submit]');
+  if(btn){btn.disabled=true;btn.textContent='Meminta kode...'}
+  if(status)status.textContent='Meminta kode pairing...';
+  if(hint)hint.textContent='Gateway sedang meminta kode. Jangan tutup halaman.';
+  const fd=new FormData(form);
+  try{
+    const r=await fetch('/wa/pair/'+id,{method:'POST',body:fd,credentials:'same-origin',headers:{'Accept':'application/json'}});
+    const d=await r.json().catch(()=>({}));
+    if(!r.ok || !d.code){
+      if(status)status.textContent='Gagal membuat kode: '+((d.error||d.status)||'unknown');
+      if(hint)hint.textContent='Gagal meminta kode. Coba lagi; jangan hapus sesi.';
+      return;
+    }
+    if(codeBox){
+      codeBox.hidden=false;
+      const label=document.createElement('div');label.className='wa-pair-code-label';label.textContent='Kode pairing';
+      const big=document.createElement('div');big.className='wa-pair-code';big.textContent=d.code;
+      const p=document.createElement('p');p.className='muted';p.textContent='Masukkan kode ini di WhatsApp → Perangkat tertaut → Lanjutkan. Kode berlaku sekitar '+(d.timeout_seconds||60)+' detik.';
+      codeBox.replaceChildren(label,big,p);
+    }
+    if(hint)hint.textContent='Masukkan kode di WhatsApp ponsel, lalu tunggu status terhubung. Kalau kode kedaluwarsa, tekan Minta Kode Pairing lagi.';
+    pairStarted[id]=true;
+    pollPair(id);
+  }catch(e){
+    if(status)status.textContent='Gateway tidak tersedia';
+    if(hint)hint.textContent='Gagal terhubung ke gateway. Coba lagi; jangan hapus sesi.';
+  }finally{
+    if(btn){btn.disabled=false;btn.textContent='Minta Kode Pairing'}
+  }
+}
+
+async function pollPair(id){
+  if(!pairStarted[id])return;
+  const status=document.getElementById('wa-status-'+id);
+  const hint=document.getElementById('wa-pair-hint-'+id);
+  try{
+    const r=await fetch('/sender/live/'+id,{cache:'no-store',credentials:'same-origin',headers:{'Accept':'application/json'}});
+    const d=await r.json().catch(()=>({}));
+    if(d.status==='ready'){
+      if(status)status.textContent='ready · Terhubung';
+      if(hint)hint.textContent='Perangkat sudah terhubung.';
+      const box=document.getElementById('wa-pair-code-'+id);if(box)box.hidden=true;
+      pairStarted[id]=false;
+      return;
+    }
+    if(d.status==='initializing'||d.status==='scan_required'||d.status==='connecting'){
+      if(status)status.textContent='Menunggu kode di WhatsApp...';
+      if(hint)hint.textContent='Buka WhatsApp → Perangkat tertaut → Lanjutkan, masukkan kode. Tunggu sampai status terhubung.';
+      setTimeout(()=>pollPair(id),5000);return;
+    }
+    if(d.status==='error'||d.status==='auth_failed'||d.status==='unavailable'||d.status==='gateway_unconfigured'){
+      if(status)status.textContent=d.status||'Gagal';
+      if(hint)hint.textContent='Koneksi gagal. Coba minta kode lagi; jangan hapus sesi.';
+      pairStarted[id]=false;
+      return;
+    }
+    if(status)status.textContent=d.status||'Menunggu...';
+    setTimeout(()=>pollPair(id),5000);
+  }catch(e){
+    if(status)status.textContent='Gateway sementara tidak tersedia';
+    if(hint)hint.textContent='Gateway belum merespons. Coba lagi; jangan hapus sesi.';
+    pairStarted[id]=false;
+  }
+}
+document.querySelectorAll('.wa-pair-form').forEach(form=>{
+  form.addEventListener('submit',event=>{event.preventDefault();requestPairCode(Number(form.dataset.sessionId),form);});
+});
 document.addEventListener('visibilitychange',()=>{
   if(document.hidden){clearTimeout(waTimer);waTimer=null}
   else if(activeWA!==null&&!waBusy){clearTimeout(waTimer);waTimer=setTimeout(()=>pollWA(activeWA,false),10000)}
@@ -681,6 +791,31 @@ def sender_session_live(sid):
     owner=query('SELECT consent FROM senders WHERE user_id=?',(uid,),True)
     if not owner or not owner['consent']:return jsonify({'status':'no_consent'}),403
     return jsonify(gateway('GET',f'/session/{sid}' + ('?start=1' if request.args.get('start')=='1' else ''),allow_error=True))
+
+@app.route('/wa/pair/<int:sid>', methods=['POST'])
+@login_required
+def wa_pair_code(sid):
+    if session.get('role')!='worker': abort(403)
+    uid=int(session['uid'])
+    if not owned_wa_session(uid,sid): abort(404)
+    verify_csrf()
+    data=request.form
+    phone=(data.get('phone') or '').strip()
+    if not phone:
+        sess=query('SELECT phone FROM wa_sessions WHERE id=? AND user_id=?',(sid,uid),True)
+        phone=(sess or {}).get('phone') or ''
+    if not re.fullmatch(r'\+?[0-9]{8,16}',phone):
+        return jsonify({'status':'invalid_phone','error':'Nomor WhatsApp tidak valid.'}),400
+    live=gateway('GET',f'/session/{sid}',allow_error=True)
+    if isinstance(live,dict) and live.get('status')=='ready':
+        return jsonify({'status':'ready'})
+    result=gateway('POST',f'/pair/{sid}',{'phone_number':phone},allow_error=True)
+    if not isinstance(result,dict) or result.get('error'):
+        status=result.get('status') if isinstance(result,dict) else 'unavailable'
+        return jsonify({'status':status,'error':result.get('error') if isinstance(result,dict) else 'Gateway tidak tersedia.'}),502
+    if result.get('status')=='pair_code_ready':
+        return jsonify({'status':'pair_code_ready','code':result.get('code'),'timeout_seconds':result.get('timeout_seconds',60)})
+    return jsonify({'status':result.get('status','pair_failed'),'error':result.get('error') or 'Gateway menolak kode pairing.'}),502
 
 # Acknowledgement receipts may arrive before the send HTTP response.
 # Store them durably, then reconcile against a recorded delivery.

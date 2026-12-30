@@ -162,6 +162,40 @@ class AutoBlastWorkerTests(unittest.TestCase):
             run = self.core.query('SELECT status FROM auto_blast_runs WHERE id=?', (run_id,), True)
             self.assertEqual(run['status'], expected)
 
+    def test_pair_code_route_returns_code(self):
+        client = self.core.app.test_client()
+        with client.session_transaction() as sess:
+            sess.clear()
+            sess['uid'] = 7001
+            sess['role'] = 'worker'
+            sess['ui_lang'] = 'id'
+        page = client.get('/auto-blast').get_data(as_text=True)
+        token = re.search(r'name="csrf_token" value="([^"]+)"', page).group(1)
+        sender_page = client.get('/sender').get_data(as_text=True)
+        self.assertIn('Kode Pairing', sender_page)
+        self.assertIn('wa-pair-form-7002', sender_page)
+        original_gateway = self.core.gateway
+
+        def fake_gateway(method, path, payload=None, allow_error=False):
+            if path.startswith('/pair/7002'):
+                return {'status': 'pair_code_ready', 'code': '123456', 'timeout_seconds': 60}
+            if path.startswith('/session/7002'):
+                return {'status': 'initializing'}
+            return original_gateway(method, path, payload, allow_error)
+
+        self.core.gateway = fake_gateway
+        try:
+            response = client.post('/wa/pair/7002', data={
+                'csrf_token': token, 'phone': '+6281234567890',
+            })
+            self.assertEqual(response.status_code, 200)
+            data = response.get_json()
+            self.assertEqual(data['status'], 'pair_code_ready')
+            self.assertEqual(data['code'], '123456')
+            self.assertEqual(data['timeout_seconds'], 60)
+        finally:
+            self.core.gateway = original_gateway
+
     def test_admin_cannot_open_auto_blast(self):
         client = self.core.app.test_client()
         with client.session_transaction() as sess:
