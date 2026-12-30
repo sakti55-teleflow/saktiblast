@@ -974,7 +974,7 @@ def campaigns():
             query('UPDATE campaigns SET status=? WHERE id=?',(status,cid))
             audit('campaign_'+action,item['title']);flash('Kampanye diaktifkan.' if action=='publish' else 'Kampanye dijeda.')
         return redirect(url_for('campaigns'))
-    items=query('SELECT c.*,(SELECT COUNT(*) FROM tariffs t WHERE t.campaign_id=c.id) AS tariff_count FROM campaigns c ORDER BY c.id DESC LIMIT 100')
+    items=query('SELECT c.*,(SELECT COUNT(*) FROM tariffs t WHERE t.campaign_id=c.id AND t.active=1) AS tariff_count FROM campaigns c ORDER BY c.id DESC LIMIT 100')
     active_count=query("SELECT COUNT(*) AS n FROM campaigns WHERE status='active'",one=True)['n']
     return page('''<h2>Campaign Center</h2><p class="section-lead">Hanya Superadmin yang mengelola kampanye. Aktifkan beberapa kampanye secara independen dan pilih satu kampanye per tarif.</p><div class="card"><h3>Uji kirim kampanye · Waxum Pilot</h3><p>1 penerima: akun WhatsApp uji milik sendiri. Pesan uji tetap: SKBLAST Waxum Pilot - tes koneksi akun sendiri.</p><p>Konfirmasi pengiriman secara manual di pilot. Kontak, isi kampanye asli, tarif, komisi, dan SEND produksi tidak digunakan untuk pengujian ini.</p><a class="wd-action" href="{{pilot_url}}/#send-test" target="_blank" rel="noopener noreferrer">SEND UJI KAMPANYE</a></div><div class="card"><h3>Buat Kampanye</h3><form method="post"><input type="hidden" name="csrf_token" value="{{csrf_token()}}"><label>Nama Kampanye<input name="title" required maxlength="120"></label><label>Isi Pesan<textarea name="message" rows="5" maxlength="2000" required></textarea></label><button name="action" value="save">Simpan Draft</button></form></div><div class="card"><h3>Kampanye Aktif: {{active_count}}</h3><p>Atur kampanye untuk setiap tarif melalui <a href="{{url_for('tariff')}}">Tarif Pesan & Kontak</a>.</p><table><tr><th>Kampanye</th><th>Status</th><th>Tarif terkait</th><th>Aksi</th></tr>{% for c in items %}<tr><td><strong>{{c.title}}</strong><details><summary>Lihat isi pesan</summary><p style="white-space:pre-wrap;overflow-wrap:anywhere">{{c.message}}</p></details></td><td>{{'Aktif' if c.status=='active' else ('Dijeda' if c.status=='paused' else 'Draft')}}</td><td>{{c.tariff_count}}</td><td><form method="post"><input type="hidden" name="csrf_token" value="{{csrf_token()}}"><input type="hidden" name="campaign_id" value="{{c.id}}">{% if c.status=='active' %}<button name="action" value="pause">Jeda</button>{% else %}<button name="action" value="publish">Aktifkan</button>{% endif %}</form></td></tr>{% else %}<tr><td colspan="4">Belum ada kampanye.</td></tr>{% endfor %}</table></div>''',items=items,active_count=active_count,pilot_url=WAXUM_PILOT_URL)
 @app.route('/audit')
@@ -1249,11 +1249,31 @@ def database_pusat():
             flash('Gagal memproses database. Cek Render Logs untuk detail kesalahan.')
         return redirect(url_for('database_pusat'))
     stats=query('SELECT COUNT(*) AS total, COALESCE(SUM(CASE WHEN tariff_id IS NULL AND opted_in=1 AND opted_out=0 THEN 1 ELSE 0 END),0) AS available FROM contacts',one=True)
-    tariffs=query('SELECT t.id,t.name,t.fee,COUNT(c.id) AS n FROM tariffs t LEFT JOIN contacts c ON c.tariff_id=t.id AND c.opted_out=0 GROUP BY t.id,t.name,t.fee ORDER BY t.id')
+    tariffs=query('SELECT t.id,t.name,t.fee,COUNT(c.id) AS n FROM tariffs t LEFT JOIN contacts c ON c.tariff_id=t.id AND c.opted_out=0 WHERE t.active=1 GROUP BY t.id,t.name,t.fee ORDER BY t.id')
     return page('''<h2>🗃️ Import Contacts</h2><p class="section-lead">Superadmin mengunggah kontak berizin satu kali, lalu membagi stok ke paket Keong, Asap, dan Premium. Member tidak bisa membuka halaman ini.</p>
     <div class="grid"><div class="card"><h3>Total kontak</h3><h1>{{stats.total}}</h1></div><div class="card"><h3>Stok belum dialokasikan</h3><h1>{{stats.available}}</h1></div></div>
     <div class="card"><h3>⬆ Upload Import Contacts</h3><p><a href="{{url_for('download_contact_template')}}">⬇ Download Template Excel (.xlsx)</a></p><form method="post" enctype="multipart/form-data"><input type="hidden" name="action" value="import"><label>File Excel / CSV / TSV<input type="file" name="file" accept=".xlsx,.csv,.tsv,.txt" required></label><p>Kolom: name, phone, opted_in, source. Kontak harus mempunyai persetujuan yang dapat diverifikasi; nomor duplikat dilewati.</p><button>Upload ke Stok Pusat</button></form></div>
     <h3>📦 Alokasi per Paket</h3><div class="grid">{% for t in tariffs %}<div class="card tariff-card"><h3>✦ {{t.name}}</h3><h2 class="gold-text">Rp {{'{:,}'.format(t.fee).replace(',','.')}}</h2><p>{{t.n}} kontak aktif</p><form method="post"><input type="hidden" name="action" value="allocate"><input type="hidden" name="tariff_id" value="{{t.id}}"><label>Jumlah kontak dari stok pusat<input type="number" name="count" min="1" max="{{stats.available}}" required></label><button {% if not stats.available %}disabled{% endif %}>Alokasikan Kontak</button></form></div>{% endfor %}</div><p class="section-lead">Alokasi mengambil kontak yang belum ditugaskan. Kontak tidak dipakai di dua paket sekaligus. Data tidak dihapus permanen agar audit dan opt-out tetap berlaku.</p>''',stats=stats,tariffs=tariffs)
+
+def archive_tariff(tid, actor):
+    """Retire a tariff without destroying its contacts or historical records."""
+    with connect() as c:
+        if DB_URL:
+            c.execute('SELECT pg_advisory_xact_lock(719301)')
+        else:
+            c.execute('BEGIN IMMEDIATE')
+        tariff_row=c.execute(sql('SELECT id FROM tariffs WHERE id=? AND active=1'),(tid,)).fetchone()
+        if not tariff_row:
+            raise ValueError('Tarif tidak ditemukan atau sudah dihapus.')
+        pending=c.execute(sql("SELECT COUNT(*) AS n FROM auto_blast_runs WHERE tariff_id=? AND status IN ('queued','running','paused')"),(tid,)).fetchone()['n']
+        if pending:
+            raise ValueError('Tarif masih digunakan oleh antrean aktif atau dijeda. Selesaikan atau hentikan antrean terlebih dahulu.')
+        released=c.execute(sql('UPDATE contacts SET tariff_id=NULL WHERE tariff_id=?'),(tid,)).rowcount
+        c.execute(sql('UPDATE tariffs SET active=0 WHERE id=? AND active=1'),(tid,))
+        c.execute(sql('INSERT INTO audit_logs (actor,action,details,created_at) VALUES (?,?,?,?)'),
+                  (actor,'tariff_archived',f'tariff={tid},released={released}',now()))
+        c.commit()
+        return released
 
 @app.route('/tariff',methods=['GET','POST'])
 @admin_only
@@ -1269,26 +1289,27 @@ def tariff():
                     query('INSERT INTO tariffs (name,fee,active) VALUES (?,?,1)',(name,fee))
                 else:
                     tid=int(request.form.get('tariff_id','0'))
-                    query('UPDATE tariffs SET name=?,fee=? WHERE id=?',(name,fee,tid))
+                    if not query('SELECT id FROM tariffs WHERE id=? AND active=1',(tid,),True):raise ValueError('Tarif tidak tersedia.')
+                    query('UPDATE tariffs SET name=?,fee=? WHERE id=? AND active=1',(name,fee,tid))
                 audit('tariff_saved',name);flash('Tarif berhasil disimpan.')
             elif action=='assign_campaign':
                 verify_csrf()
                 tid=int(request.form.get('tariff_id','0'))
                 if 'campaign_id' not in request.form:raise ValueError('Pilih kampanye aktif atau opsi Tidak ada.')
                 raw_id=request.form.get('campaign_id','').strip()
-                if not query('SELECT id FROM tariffs WHERE id=?',(tid,),True):raise ValueError('Tarif tidak ditemukan.')
+                if not query('SELECT id FROM tariffs WHERE id=? AND active=1',(tid,),True):raise ValueError('Tarif tidak ditemukan.')
                 cid=int(raw_id) if raw_id else None
                 if cid is not None and not query("SELECT id FROM campaigns WHERE id=? AND status='active'",(cid,),True):raise ValueError('Pilih kampanye yang aktif.')
-                query('UPDATE tariffs SET campaign_id=? WHERE id=?',(cid,tid))
+                query('UPDATE tariffs SET campaign_id=? WHERE id=? AND active=1',(cid,tid))
                 audit('tariff_campaign_assigned',f'tariff={tid},campaign={cid}');flash('Pilihan kampanye tarif disimpan.')
             elif action=='delete_tariff':
+                verify_csrf()
                 tid=int(request.form.get('tariff_id','0'))
-                used=query('SELECT COUNT(*) AS n FROM contacts WHERE tariff_id=?',(tid,),True)['n']
-                if used:raise ValueError('Tarif masih memiliki kontak. Pindahkan kontak sebelum menghapus.')
-                query('DELETE FROM tariffs WHERE id=?',(tid,));audit('tariff_deleted',str(tid));flash('Tarif dihapus.')
+                released=archive_tariff(tid,session.get('uid'))
+                flash(f'Tarif dihapus dari daftar aktif. {released} kontak dikembalikan ke data belum dialokasikan; status persetujuan dan riwayat tetap disimpan.')
             elif action=='add_contact':
                 tid=int(request.form.get('tariff_id','0'))
-                if not query('SELECT id FROM tariffs WHERE id=?',(tid,),True):raise ValueError('Tarif tidak ditemukan.')
+                if not query('SELECT id FROM tariffs WHERE id=? AND active=1',(tid,),True):raise ValueError('Tarif tidak ditemukan.')
                 phone=request.form.get('phone','').strip();name=request.form.get('name','').strip()[:100]
                 source=request.form.get('source','').strip()[:250]
                 if not re.fullmatch(r'\+?[0-9]{8,16}',phone) or not source or request.form.get('opted_in')!='yes':raise ValueError('Nomor valid dan bukti persetujuan kontak wajib diisi.')
@@ -1299,7 +1320,7 @@ def tariff():
                 audit('tariff_contact_added',str(tid));flash('Kontak berhasil disimpan ke tarif.')
             elif action=='import_contacts':
                 tid=int(request.form.get('tariff_id','0'))
-                if not query('SELECT id FROM tariffs WHERE id=?',(tid,),True):raise ValueError('Tarif tidak ditemukan.')
+                if not query('SELECT id FROM tariffs WHERE id=? AND active=1',(tid,),True):raise ValueError('Tarif tidak ditemukan.')
                 f=request.files.get('file')
                 if not f or not f.filename:raise ValueError('Pilih file CSV atau TSV terlebih dahulu.')
                 if not f.filename.lower().endswith(('.csv','.tsv','.txt')):raise ValueError('Format file harus .csv, .tsv, atau .txt.')
@@ -1334,12 +1355,12 @@ def tariff():
                 query('UPDATE contacts SET opted_out=1 WHERE id=?',(cid,));audit('contact_optout',str(cid));flash('Kontak di-opt-out.')
         except (ValueError,TypeError,UnicodeDecodeError) as e:flash('Gagal: '+str(e))
         return redirect(url_for('tariff'))
-    tariffs=query('SELECT t.*,cmp.title AS campaign_title,cmp.status AS campaign_status,COUNT(c.id) AS contact_count FROM tariffs t LEFT JOIN contacts c ON c.tariff_id=t.id AND c.opted_out=0 LEFT JOIN campaigns cmp ON cmp.id=t.campaign_id GROUP BY t.id,t.name,t.fee,t.active,t.campaign_id,cmp.title,cmp.status ORDER BY t.id')
+    tariffs=query('SELECT t.*,cmp.title AS campaign_title,cmp.status AS campaign_status,COUNT(c.id) AS contact_count FROM tariffs t LEFT JOIN contacts c ON c.tariff_id=t.id AND c.opted_out=0 LEFT JOIN campaigns cmp ON cmp.id=t.campaign_id WHERE t.active=1 GROUP BY t.id,t.name,t.fee,t.active,t.campaign_id,cmp.title,cmp.status ORDER BY t.id')
     campaign_choices=query("SELECT id,title FROM campaigns WHERE status='active' ORDER BY id DESC")
     contacts=query('SELECT c.*,t.name AS tariff_name FROM contacts c LEFT JOIN tariffs t ON t.id=c.tariff_id ORDER BY c.id DESC LIMIT 300')
     return page('''<h2>💎 Tarif Pesan & Kontak</h2><p class="section-lead">Setiap kontak berada di satu kategori tarif. Penghasilan mengikuti tarif yang dipilih dan baru dikreditkan setelah ACK_SERVER.</p>
     <div class="card"><h3>➕ Tambah Tarif Baru</h3><form method="post"><input type="hidden" name="action" value="add_tariff"><label>Nama Tarif<input name="name" placeholder="Contoh: Tarif Rp700" required></label><label>Upah per pesan (Rp)<input name="fee" type="number" min="0" max="1000000" value="700" required></label><button>Tambah Tarif</button></form></div>
-    <div class="grid">{% for t in tariffs %}<div class="card tariff-card"><h3>✦ {{t.name}}</h3><h1 class="gold-text">Rp {{'{:,}'.format(t.fee).replace(',','.')}}</h1><p>{{t.contact_count}} kontak aktif</p><div class="campaign-assignment"><p><strong>Kampanye:</strong> {{t.campaign_title or 'Belum ditentukan'}}{% if t.campaign_status and t.campaign_status!='active' %} <span class="warn">(tidak aktif)</span>{% endif %}</p><form method="post"><input type="hidden" name="csrf_token" value="{{csrf_token()}}"><input type="hidden" name="action" value="assign_campaign"><input type="hidden" name="tariff_id" value="{{t.id}}"><label>Pilih 1 kampanye aktif<select name="campaign_id"><option value="">— Tidak ada —</option>{% for cm in campaign_choices %}<option value="{{cm.id}}" {% if t.campaign_id==cm.id %}selected{% endif %}>{{cm.title}}</option>{% endfor %}{% if t.campaign_id and t.campaign_status!='active' %}<option value="{{t.campaign_id}}" selected disabled>{{t.campaign_title}} (tidak aktif)</option>{% endif %}</select></label><button>Simpan Kampanye</button></form></div><details><summary>✏️ Edit Tarif</summary><form method="post"><input type="hidden" name="action" value="edit_tariff"><input type="hidden" name="tariff_id" value="{{t.id}}"><label>Nama<input name="name" value="{{t.name}}" required></label><label>Tarif (Rp)<input name="fee" type="number" min="0" max="1000000" value="{{t.fee}}" required></label><button>Simpan</button></form></details><details><summary>📦 Alokasi Database</summary><form method="post" action="{{url_for('database_pusat')}}"><input type="hidden" name="action" value="allocate"><input type="hidden" name="tariff_id" value="{{t.id}}"><label>Ambil jumlah kontak dari stok pusat<input name="count" type="number" min="1" step="1" required></label><button>Alokasikan</button></form><p><a href="{{url_for('database_pusat')}}">Buka Import Contact →</a></p></details><form method="post" onsubmit="return confirm('Hapus tarif ini?')"><input type="hidden" name="action" value="delete_tariff"><input type="hidden" name="tariff_id" value="{{t.id}}"><button class="danger-button">Hapus Tarif</button></form></div>{% endfor %}</div>
+    <div class="grid">{% for t in tariffs %}<div class="card tariff-card"><h3>✦ {{t.name}}</h3><h1 class="gold-text">Rp {{'{:,}'.format(t.fee).replace(',','.')}}</h1><p>{{t.contact_count}} kontak aktif</p><div class="campaign-assignment"><p><strong>Kampanye:</strong> {{t.campaign_title or 'Belum ditentukan'}}{% if t.campaign_status and t.campaign_status!='active' %} <span class="warn">(tidak aktif)</span>{% endif %}</p><form method="post"><input type="hidden" name="csrf_token" value="{{csrf_token()}}"><input type="hidden" name="action" value="assign_campaign"><input type="hidden" name="tariff_id" value="{{t.id}}"><label>Pilih 1 kampanye aktif<select name="campaign_id"><option value="">— Tidak ada —</option>{% for cm in campaign_choices %}<option value="{{cm.id}}" {% if t.campaign_id==cm.id %}selected{% endif %}>{{cm.title}}</option>{% endfor %}{% if t.campaign_id and t.campaign_status!='active' %}<option value="{{t.campaign_id}}" selected disabled>{{t.campaign_title}} (tidak aktif)</option>{% endif %}</select></label><button>Simpan Kampanye</button></form></div><details><summary>✏️ Edit Tarif</summary><form method="post"><input type="hidden" name="action" value="edit_tariff"><input type="hidden" name="tariff_id" value="{{t.id}}"><label>Nama<input name="name" value="{{t.name}}" required></label><label>Tarif (Rp)<input name="fee" type="number" min="0" max="1000000" value="{{t.fee}}" required></label><button>Simpan</button></form></details><details><summary>📦 Alokasi Database</summary><form method="post" action="{{url_for('database_pusat')}}"><input type="hidden" name="action" value="allocate"><input type="hidden" name="tariff_id" value="{{t.id}}"><label>Ambil jumlah kontak dari stok pusat<input name="count" type="number" min="1" step="1" required></label><button>Alokasikan</button></form><p><a href="{{url_for('database_pusat')}}">Buka Import Contact →</a></p></details><form method="post" onsubmit="return confirm('Hapus tarif dari daftar aktif dan kembalikan seluruh kontak ke data belum dialokasikan? Riwayat dan status opt-out tetap disimpan.')"><input type="hidden" name="csrf_token" value="{{csrf_token()}}"><input type="hidden" name="action" value="delete_tariff"><input type="hidden" name="tariff_id" value="{{t.id}}"><button class="danger-button">Hapus Tarif</button></form></div>{% endfor %}</div>
     <div class="card"><h3>Daftar Kontak per Tarif</h3><table><tr><th>Nama</th><th>Nomor</th><th>Tarif</th><th>Persetujuan</th><th>Aksi</th></tr>{% for c in contacts %}<tr><td>{{c.name}}</td><td>{{c.phone}}</td><td>{{c.tariff_name or 'Belum dikategorikan'}}</td><td>{{'Opt-out' if c.opted_out else 'Opt-in'}}</td><td>{% if c.opted_in and not c.opted_out and c.source and c.tariff_id %}<p><a href="{{url_for('admin_contact_review',contact_id=c.id)}}">Pilih untuk review</a></p>{% endif %}{% if not c.opted_out %}<form method="post"><input type="hidden" name="action" value="optout"><input type="hidden" name="contact_id" value="{{c.id}}"><button>Opt-out</button></form>{% endif %}</td></tr>{% endfor %}</table></div>''',tariffs=tariffs,contacts=contacts,campaign_choices=campaign_choices)
 
 @app.route('/admin/contact-review/<int:contact_id>',methods=['GET','POST'])
