@@ -52,8 +52,10 @@ def init():
     'CREATE TABLE IF NOT EXISTS reviewed_send_limits (user_id INT PRIMARY KEY, next_allowed_at TEXT NOT NULL, request_key TEXT)',
     'CREATE TABLE IF NOT EXISTS single_contact_review (selection_id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, contact_id INTEGER NOT NULL, tariff_id INTEGER NOT NULL, campaign_id INTEGER NOT NULL, review_id TEXT NOT NULL, selected_at TEXT NOT NULL)',
     'CREATE TABLE IF NOT EXISTS manual_review_goals (user_id INTEGER NOT NULL, campaign_id INTEGER NOT NULL, target_count INTEGER NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY(user_id,campaign_id))',
+    'CREATE TABLE IF NOT EXISTS auto_blast_runs (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, session_id INTEGER NOT NULL, tariff_id INTEGER NOT NULL, campaign_id INTEGER NOT NULL, message TEXT NOT NULL, fee INTEGER NOT NULL, target_count INTEGER NOT NULL, delay_seconds INTEGER NOT NULL, status TEXT NOT NULL DEFAULT \'queued\', sent_count INTEGER NOT NULL DEFAULT 0, failed_count INTEGER NOT NULL DEFAULT 0, uncertain_count INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, started_at TEXT, next_attempt_at TEXT, paused_at TEXT, finished_at TEXT, paused_reason TEXT, last_error TEXT)',
+    'CREATE TABLE IF NOT EXISTS auto_blast_recipients (id INTEGER PRIMARY KEY, run_id INTEGER NOT NULL, contact_id INTEGER NOT NULL, status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, provider_id TEXT, error TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE(run_id, contact_id))',
+    'CREATE TABLE IF NOT EXISTS auto_blast_worker (id INTEGER PRIMARY KEY CHECK(id=1), last_seen TEXT NOT NULL)',
     'CREATE TABLE IF NOT EXISTS audit_logs (id INTEGER PRIMARY KEY, actor INTEGER, action TEXT NOT NULL, details TEXT, created_at TEXT NOT NULL)',
-    'CREATE TABLE IF NOT EXISTS payout_accounts (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, method TEXT NOT NULL, provider TEXT NOT NULL, account_number TEXT NOT NULL, account_name TEXT NOT NULL, created_at TEXT NOT NULL)',
     'CREATE TABLE IF NOT EXISTS worker_earnings (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, amount INTEGER NOT NULL, note TEXT NOT NULL, created_at TEXT NOT NULL)',
     'CREATE TABLE IF NOT EXISTS withdrawals (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, payout_account_id INTEGER NOT NULL, amount INTEGER NOT NULL, status TEXT NOT NULL DEFAULT \'pending\', requested_at TEXT NOT NULL, processed_at TEXT, processed_by INTEGER, admin_note TEXT)'
     ,'CREATE TABLE IF NOT EXISTS message_acks (provider_id TEXT PRIMARY KEY, ack INTEGER NOT NULL, received_at TEXT NOT NULL)'
@@ -208,7 +210,7 @@ BASE='''<!doctype html>
 <details class="sidebar-group"{% if request.endpoint=='withdraw_admin' %} open{% endif %}><summary title="{{ 'Keuangan' if ui_lang=='id' else 'Finance' }}" aria-label="{{ 'Keuangan' if ui_lang=='id' else 'Finance' }}"><span class="sidebar-icon" aria-hidden="true">◇</span><span class="sidebar-label">{{ 'Keuangan' if ui_lang=='id' else 'Finance' }}</span><span class="sidebar-group-count" data-sidebar-badge="wd-nav-count" hidden></span><span class="sidebar-chevron" aria-hidden="true">›</span></summary><div class="sidebar-submenu">{{ side_link('withdraw_admin',ui_text['Withdraw'],'•',[],'wd-nav-count') }}</div></details>
 {{ side_link('audit_view',ui_text['Audit'],'≡') }}
 {% else %}
-<details class="sidebar-group"{% if request.endpoint in ['sender','blast_simulator','member_tariff'] %} open{% endif %}><summary title="{{ 'Perangkat & Pesan' if ui_lang=='id' else 'Devices & Messages' }}" aria-label="{{ 'Perangkat & Pesan' if ui_lang=='id' else 'Devices & Messages' }}"><span class="sidebar-icon" aria-hidden="true">▤</span><span class="sidebar-label">{{ 'Perangkat & Pesan' if ui_lang=='id' else 'Devices & Messages' }}</span><span class="sidebar-chevron" aria-hidden="true">›</span></summary><div class="sidebar-submenu">{{ side_link('sender',ui_text['Sender Saya'],'•',['blast_simulator']) }}{{ side_link('member_tariff',ui_text['Tarif Pesan'],'•') }}</div></details>
+<details class="sidebar-group"{% if request.endpoint in ['sender','blast_simulator','auto_blast','member_tariff'] %} open{% endif %}><summary title="{{ 'Perangkat & Pesan' if ui_lang=='id' else 'Devices & Messages' }}" aria-label="{{ 'Perangkat & Pesan' if ui_lang=='id' else 'Devices & Messages' }}"><span class="sidebar-icon" aria-hidden="true">▤</span><span class="sidebar-label">{{ 'Perangkat & Pesan' if ui_lang=='id' else 'Devices & Messages' }}</span><span class="sidebar-chevron" aria-hidden="true">›</span></summary><div class="sidebar-submenu">{{ side_link('sender',ui_text['Sender Saya'],'•',['blast_simulator']) }}{{ side_link('auto_blast','Blast Otomatis','⚡') }}{{ side_link('member_tariff',ui_text['Tarif Pesan'],'•') }}</div></details>
 <details class="sidebar-group"{% if request.endpoint=='withdraw_worker' %} open{% endif %}><summary title="{{ 'Keuangan' if ui_lang=='id' else 'Finance' }}" aria-label="{{ 'Keuangan' if ui_lang=='id' else 'Finance' }}"><span class="sidebar-icon" aria-hidden="true">◇</span><span class="sidebar-label">{{ 'Keuangan' if ui_lang=='id' else 'Finance' }}</span><span class="sidebar-chevron" aria-hidden="true">›</span></summary><div class="sidebar-submenu">{{ side_link('withdraw_worker',ui_text['Withdraw'],'•') }}</div></details>
 {% endif %}
 <div class="sidebar-logout">{{ side_link('logout',ui_text['Keluar'],'↪') }}</div></div>
@@ -222,7 +224,7 @@ BASE='''<!doctype html>
 <main><div class="welcome-banner"><div><span class="welcome-eyebrow">✦ SKBLAST ROYAL EXPERIENCE</span><h1>{{ 'Selamat Datang di' if ui_lang=='id' else 'Welcome to' }} <em>SKBLAST</em></h1><p>Smart Sender Management · Connect • Send • Earn</p></div><div class="welcome-orb" aria-hidden="true"><img src="/static/waflux-icon.svg" alt=""></div></div><div class="page-kicker">✦ SKBLAST · SECURE MANAGEMENT PORTAL</div>
 {% for m in get_flashed_messages() %}<div class="flash">{{m}}</div>{% endfor %}
 {{content|safe}}</main>
-{% if session.uid and session.role=='worker' %}<nav class="worker-bottom-nav" aria-label="Navigasi utama">{{worker_link('dashboard','Dashboard','⌂')}}{{worker_link('sender',ui_text['Perangkat'],'▤',['blast_simulator'])}}{{worker_link('withdraw_worker',ui_text['Penarikan'],'↗')}}{{worker_link('member_referral',ui_text['Afiliasi'],'◇')}}{{worker_link('change_password',ui_text['Akun'],'⚙')}}</nav>{% endif %}
+{% if session.uid and session.role=='worker' %}<nav class="worker-bottom-nav" aria-label="Navigasi utama">{{worker_link('dashboard','Dashboard','⌂')}}{{worker_link('sender',ui_text['Perangkat'],'▤',['blast_simulator','auto_blast'])}}{{worker_link('auto_blast','Blast Otomatis','⚡')}}{{worker_link('withdraw_worker',ui_text['Penarikan'],'↗')}}{{worker_link('member_referral',ui_text['Afiliasi'],'◇')}}{{worker_link('change_password',ui_text['Akun'],'⚙')}}</nav>{% endif %}
 
 <footer class="footer"><span>✦ SKBLAST</span> · Smart Sender Management <span class="footer-dot">◆</span> Secure Workspace</footer></div>
 {% if session.uid and session.role=='admin' %}<div id="wd-toast" class="wd-toast" hidden role="status"><strong>🔔 Permintaan Withdraw Baru</strong><div id="wd-toast-text"></div><a href="{{url_for('withdraw_admin')}}">Lihat permintaan →</a><button type="button" onclick="document.getElementById('wd-toast').hidden=true">Tutup</button></div><script>
@@ -501,7 +503,7 @@ def sender():
 <div id="wa-tools-{{item.id}}" hidden style="margin-top:16px">
   <h4>Pengaturan pengiriman</h4>
   <p class="muted">WhatsApp sudah terhubung. Setiap sesi memiliki pengaturan tersendiri.</p>
-  {% if selected_tariff %}<a class="wd-action" href="{{url_for('blast_simulator',session_id=item.id,tariff_id=selected_tariff.id)}}">Blast Sekarang</a>{% else %}<p>Pilih tarif pesan sebelum membuka pengiriman.</p><a class="wd-action" href="{{url_for('member_tariff')}}">Atur tarif pesan →</a>{% endif %}
+  {% if selected_tariff %}<a class="wd-action" href="{{url_for('blast_simulator',session_id=item.id,tariff_id=selected_tariff.id)}}">Blast Sekarang</a><a class="wd-action" href="{{url_for('auto_blast',session_id=item.id,tariff_id=selected_tariff.id)}}">Blast Otomatis</a>{% else %}<p>Pilih tarif pesan sebelum membuka pengiriman.</p><a class="wd-action" href="{{url_for('member_tariff')}}">Atur tarif pesan →</a>{% endif %}
   <p class="muted">Pengiriman manual, satu penerima per konfirmasi.</p>
 </div>
 {% endif %}
@@ -1024,6 +1026,13 @@ def set_setting(key,value):
         query('UPDATE settings SET value=? WHERE key=?',(value,key))
     else:
         query('INSERT INTO settings (key,value) VALUES (?,?)',(key,value))
+
+def set_auto_run(run_id, **fields):
+    if not fields:return
+    assignments=', '.join(f'{k}=?' for k in fields)
+    with connect() as c:
+        c.execute(sql(f'UPDATE auto_blast_runs SET {assignments} WHERE id=?'), list(fields.values())+[run_id])
+        c.commit()
 
 def wallet_totals(uid):
     row=query('SELECT COALESCE(SUM(amount),0) AS total FROM worker_earnings WHERE user_id=?',(uid,),True)
@@ -1610,6 +1619,104 @@ def blast_simulator():
     <div class="card"><h3>Progres campaign</h3><p>{{'Dijeda' if review_state=='paused' else ('Dihentikan' if review_state=='stopped' else ('Target tercapai' if goal_complete else 'Siap'))}} · {{'Belum ada pengiriman.' if not progress.reserved else 'Pengajuan tercatat.'}}</p><progress value="{{progress.submitted}}" max="{{goal.target_count if goal else ([1,progress.reserved]|max)}}" style="width:100%;height:8px;accent-color:#e5ae43"></progress><p>{{progress.submitted}} / {{goal.target_count if goal else 0}} diajukan{% if progress.pending %} · {{progress.pending}} sedang dicek/belum pasti{% endif %}</p><p class="muted">SEND hanya satu penerima per konfirmasi. PAUSE dan STOP berlaku pada review di sesi browser ini; pesan yang sudah diajukan tidak dibatalkan. Riwayat tetap tersimpan dan saldo mengikuti ACK_SERVER.</p></div>
     <script>(()=>{const form=document.getElementById('review-send'),send=document.getElementById('blast-send'),panel=document.getElementById('send-cooldown'),clock=document.getElementById('send-cooldown-clock'),notice=document.getElementById('send-cooldown-status');if(!panel||!clock||!notice)return;const review=form?document.getElementById('recipient-review'):null,confirm=form?form.querySelector('[name=confirm_recipient]'):null;let remaining=Math.max(0,Number(panel.dataset.seconds)||0),submitting=false;const format=n=>String(Math.floor(n/60)).padStart(2,'0')+':'+String(n%60).padStart(2,'0');const picker=document.getElementById('import-review-panel');const draw=()=>{clock.textContent=format(remaining);if(picker)picker.hidden=remaining>0;if(form&&send&&review&&confirm)send.disabled=submitting||remaining>0||!review.open||!confirm.checked;};if(review&&confirm){review.addEventListener('toggle',()=>{if(!review.open)confirm.checked=false;draw()});confirm.addEventListener('change',draw);}draw();if(remaining>0){const end=Date.now()+remaining*1000;const tick=setInterval(()=>{remaining=Math.max(0,Math.ceil((end-Date.now())/1000));draw();if(!remaining){clearInterval(tick);if(!submitting)notice.textContent='Jeda selesai. SEND tetap memerlukan konfirmasi penerima.';}},250);}if(form&&send&&review&&confirm)form.addEventListener('submit',e=>{if(submitting||remaining>0||!review.open||!confirm.checked){e.preventDefault();return}submitting=true;send.disabled=true;send.textContent='Mengirim...';notice.textContent='Menunggu konfirmasi server. Jangan kirim ulang.';setTimeout(()=>{if(submitting){send.textContent='Status belum dikonfirmasi';notice.textContent='Respons server lebih lama dari biasanya. Jangan kirim ulang sebelum status terkonfirmasi.';}},15000);});})();</script>''',sid=sid,tid=tid,active=active,token=token,delay=delay,remaining=remaining,selection=selection,selection_origin=selection_origin,goal=goal,progress=progress,goal_complete=goal_complete,browse=browse,contact_options=contact_options,available=available,review_state=review_state)
 
+
+@app.route('/auto-blast', methods=['GET','POST'])
+@login_required
+def auto_blast():
+    if session.get('role')!='worker':abort(403)
+    uid=int(session['uid'])
+    if request.method=='POST':
+        verify_csrf()
+        try:
+            sid=int(request.form.get('session_id','0'));tid=int(request.form.get('tariff_id','0'))
+            target=int(request.form.get('target_count','50'));delay=int(request.form.get('send_delay','60'))
+        except (TypeError,ValueError):
+            flash('Data pengiriman tidak valid.');return redirect(url_for('auto_blast'))
+        if not owned_wa_session(uid,sid):flash('Perangkat tidak valid.');return redirect(url_for('auto_blast'))
+        owner=query('SELECT consent FROM senders WHERE user_id=?',(uid,),True)
+        if not owner or not owner['consent']:flash('Izin sender belum aktif. Hubungi admin.');return redirect(url_for('auto_blast'))
+        active=query("SELECT cmp.id AS campaign_id,cmp.message,t.fee FROM tariffs t JOIN campaigns cmp ON cmp.id=t.campaign_id WHERE t.id=? AND t.active=1 AND cmp.status='active'",(tid,),True)
+        if not active:flash('Tarif/kampanye belum aktif.');return redirect(url_for('auto_blast'))
+        if not 1<=target<=1000 or not 60<=delay<=3600:flash('Target 1–1000 dan jeda 60–3600 detik.');return redirect(url_for('auto_blast'))
+        existing=query("SELECT id FROM auto_blast_runs WHERE user_id=? AND session_id=? AND tariff_id=? AND campaign_id=? AND status IN ('queued','running') ORDER BY id DESC LIMIT 1",(uid,sid,tid,active['campaign_id']),True)
+        if existing:flash('Masih ada run aktif untuk kombinasi ini.');return redirect(url_for('auto_blast'))
+        with connect() as c:
+            cur=c.execute(sql("INSERT INTO auto_blast_runs (user_id,session_id,tariff_id,campaign_id,message,fee,target_count,delay_seconds,status,created_at) VALUES (?,?,?,?,?,?,?,?,'queued',?) RETURNING id"),(uid,sid,tid,active['campaign_id'],active['message'],int(active['fee']),target,delay,now()))
+            row=cur.fetchone();run_id=row['id'] if row else cur.lastrowid;c.commit()
+        flash('Run dibuat. Pastikan worker auto blast aktif di Render agar kirim berjalan.')
+        return redirect(url_for('auto_blast_status',run_id=run_id))
+    sessions=query("SELECT s.id,s.label,s.phone FROM wa_sessions s JOIN senders se ON se.user_id=s.user_id WHERE s.user_id=? AND se.consent=1 ORDER BY s.id",(uid,))
+    tariffs=query("""SELECT t.id,t.name,t.fee,cmp.id AS campaign_id,cmp.title AS campaign_title,
+        (SELECT COUNT(*) FROM contacts c WHERE c.tariff_id=t.id AND c.opted_in=1 AND c.opted_out=0 AND TRIM(COALESCE(c.source,''))<>'') AS eligible
+        FROM tariffs t JOIN campaigns cmp ON cmp.id=t.campaign_id WHERE t.active=1 AND cmp.status='active' ORDER BY t.id""")
+    return page('''<h2>Blast Otomatis</h2>
+    <p class="section-lead">Alur: 1 tautkan perangkat → 2 pilih tarif → 3 isi jumlah kontak → 4 Start. Kirim tetap lewat gateway yang ada; worker otomatis mengatur jeda dan berhenti di target.</p>
+    <div class="card"><h3>Atur blast</h3>
+      <form method="post"><input type="hidden" name="csrf_token" value="{{csrf_token()}}">
+        <label>Langkah 1 — Perangkat<select name="session_id" required>{% for s in sessions %}<option value="{{s.id}}">{{s.label or 'Sesi '+str(s.id)}} · •••{{s.phone[-4:] if s.phone else ''}}</option>{% else %}<option value="">Belum ada perangkat terhubung</option>{% endfor %}</select></label>
+        <label>Langkah 2 — Tarif / Kampanye<select name="tariff_id" required>{% for t in tariffs %}<option value="{{t.id}}">{{t.name}} · Rp {{'{:,}'.format(t.fee).replace(',','.')}} · {{t.campaign_title}} ({{t.eligible}} kontak)</option>{% else %}<option value="">Belum ada tarif+kampanye aktif</option>{% endfor %}</select></label>
+        <label>Langkah 3 — Jumlah kontak<input type="number" name="target_count" min="1" max="1000" value="50" required></label>
+        <label>Jeda antar pesan (detik)<input type="number" name="send_delay" min="60" max="3600" value="60" required></label>
+        <button {% if not sessions or not tariffs %}disabled{% endif %}>Start Blast</button>
+      </form>
+      <p class="muted">Default: 50 kontak, jeda 60 detik, semua kontak yang memenuhi syarat (opt-in, belum opt-out, ada sumber izin), lanjut ke kontak berikutnya jika ada yang gagal. Target dihitung dari pesan yang diterima gateway (submitted), bukan ACK_SERVER.</p>
+    </div>
+    <div class="card"><h3>Catatan</h3><ul class="muted"><li>Kirim satu per satu lewat <code>/send</code> pada gateway yang sudah ada.</li><li>Jika gateway memberi hasil tidak pasti (timeout/5xx), run akan dijeda untuk mencegah kirim ganda; pesan yang jelas ditolak dilaporkan dan dilanjutkan.</li><li>PAUSE/LANJUT/STOP bisa dikendalikan di halaman run.</li><li>Saldo/penghasilan dihitung setelah ACK_SERVER, seperti pesan manual.</li></ul></div>
+    <p><a href="{{url_for('sender')}}">← Kembali ke Sender Saya</a></p>''',sessions=sessions,tariffs=tariffs)
+
+@app.route('/auto-blast/<int:run_id>')
+@login_required
+def auto_blast_status(run_id):
+    if session.get('role')!='worker':abort(403)
+    uid=int(session['uid'])
+    run=query("SELECT * FROM auto_blast_runs WHERE id=? AND user_id=?",(run_id,uid),True)
+    if not run:abort(404)
+    recipients=query("""SELECT r.id,r.status,r.attempts,r.provider_id,r.error,r.created_at,c.name,c.phone
+        FROM auto_blast_recipients r JOIN contacts c ON c.id=r.contact_id WHERE r.run_id=? ORDER BY r.id""",(run_id,))
+    worker=query('SELECT last_seen FROM auto_blast_worker WHERE id=1', (), True)
+    worker_ok=False
+    if worker and worker['last_seen']:
+        try:worker_ok=(datetime.now(timezone.utc)-datetime.fromisoformat(worker['last_seen'])).total_seconds()<300
+        except ValueError:pass
+    return page('''<h2>Blast Otomatis #{{run.id}}</h2>
+    <div class="card"><h3>Status run</h3>
+      <p><strong>{{run.status|upper}}</strong> · target {{run.target_count}} · terkirim {{run.sent_count}} · gagal {{run.failed_count}} · tidak pasti {{run.uncertain_count}}</p>
+      <p>Jeda {{run.delay_seconds}} detik · Tarif Rp {{'{:,}'.format(run.fee).replace(',','.')}} · Dibuat {{run.created_at}}</p>
+      {% if run.paused_reason %}<p class="warn">Alasan jeda: {{run.paused_reason}}{% if run.last_error %} — {{run.last_error}}{% endif %}</p>{% elif run.last_error %}<p class="muted">{{run.last_error}}</p>{% endif %}
+      <p>Worker: {% if worker_ok %}<span class="ok">AKTIF</span> (heartbeat terakhir {{worker.last_seen}}){% else %}<span class="warn">BELUM AKTIF / MENUNGGU</span> — pastikan background worker berjalan di Render{% endif %}</p>
+      <progress value="{{run.sent_count}}" max="{{run.target_count}}" style="width:100%;height:10px;accent-color:#e5ae43"></progress>
+      <form method="post" action="{{url_for('auto_blast_control',run_id=run.id)}}" style="margin-top:12px"><input type="hidden" name="csrf_token" value="{{csrf_token()}}">
+        <button name="action" value="pause" {% if run.status not in ('queued','running') %}disabled{% endif %}>PAUSE</button>
+        <button name="action" value="resume" {% if run.status!='paused' %}disabled{% endif %}>LANJUT</button>
+        <button name="action" value="stop" {% if run.status in ('completed','stopped') %}disabled{% endif %}>STOP</button>
+      </form>
+      <p class="muted">PAUSE menghentikan pengiriman berikutnya; pesan yang sudah terkirim tidak dibatalkan. STOP menandai run selesai lebih awal.</p>
+    </div>
+    <div class="card"><h3>Penerima</h3><table><tr><th>#</th><th>Nama</th><th>Nomor</th><th>Status</th><th>Coba</th><th>Provider ID</th><th>Error / catatan</th></tr>
+      {% for r in recipients %}<tr><td>{{r.id}}</td><td>{{r.name or '-'}}</td><td>••••{{r.phone[-4:] if r.phone else '-'}}</td><td>{{r.status}}</td><td>{{r.attempts}}</td><td>{{r.provider_id[:18] if r.provider_id else '-'}}</td><td class="muted">{{r.error or ''}}</td></tr>{% else %}<tr><td colspan="7">Belum ada penerima diproses.</td></tr>{% endfor %}
+    </table></div>
+    <p><a href="{{url_for('auto_blast')}}">← Buat run lain</a> · <a href="{{url_for('sender')}}">Sender Saya</a></p>''',run=run,recipients=recipients,worker_ok=worker_ok,worker=worker)
+
+@app.route('/auto-blast/<int:run_id>/control',methods=['POST'])
+@login_required
+def auto_blast_control(run_id):
+    if session.get('role')!='worker':abort(403)
+    uid=int(session['uid']);verify_csrf()
+    run=query("SELECT * FROM auto_blast_runs WHERE id=? AND user_id=?",(run_id,uid),True)
+    if not run:abort(404)
+    action=request.form.get('action','')
+    if action=='pause' and run['status'] in ('queued','running'):
+        set_auto_run(run_id,status='paused',paused_at=now(),paused_reason='manual',next_attempt_at=None)
+        flash('Run dijeda.')
+    elif action=='resume' and run['status']=='paused':
+        set_auto_run(run_id,status='running',next_attempt_at=now(),paused_at=None,paused_reason=None)
+        flash('Run dilanjutkan.')
+    elif action=='stop' and run['status'] in ('queued','running','paused'):
+        set_auto_run(run_id,status='stopped',finished_at=now(),next_attempt_at=None)
+        flash('Run dihentikan.')
+    else:
+        flash('Aksi tidak berlaku untuk status run ini.')
+    return redirect(url_for('auto_blast_status',run_id=run_id))
 
 # Separate, admin-only connectivity pilot. No production sessions or credentials are transferred.
 WAXUM_PILOT_URL='https://saktiblast-waxum-pilot.onrender.com'
