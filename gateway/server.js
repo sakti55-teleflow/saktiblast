@@ -159,7 +159,7 @@ function getClient(id) {
 
   client.on('qr', async qr => {
     try {
-      state.qr = await QRCode.toDataURL(qr);
+      state.qr = await QRCode.toDataURL(qr, { errorCorrectionLevel: 'Q', margin: 4, width: 600 });
       state.status = 'scan_required';
       state.error = null;
       console.log(`[WA ${id}] QR generated`);

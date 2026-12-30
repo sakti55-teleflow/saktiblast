@@ -498,7 +498,6 @@ def sender():
 <div id="wa-qr-{{item.id}}"></div>
 <p id="wa-hint-{{item.id}}" class="muted" aria-live="polite" style="font-size:12px;margin:8px 0">Tekan Hubungkan satu kali, lalu tunggu hasil dari gateway. Jangan hapus sesi jika koneksi lambat.</p>
 <button type="button" class="wa-connect-btn" data-session-id="{{item.id}}">Hubungkan / Scan QR</button>
-<button type="button" class="wa-qr-open" data-qr-open="{{item.id}}">Lihat QR</button>
 <div id="wa-tools-{{item.id}}" hidden style="margin-top:16px">
   <h4>Pengaturan pengiriman</h4>
   <p class="muted">WhatsApp sudah terhubung. Setiap sesi memiliki pengaturan tersendiri.</p>
@@ -510,14 +509,6 @@ def sender():
 <input type="hidden" name="csrf_token" value="{{csrf_token()}}"><input type="hidden" name="session_id" value="{{item.id}}">
 <input type="hidden" name="action" value="delete">
 <button class="danger-button" type="submit">🗑 Hapus WhatsApp</button></form>
-<div id="wa-qr-modal-{{item.id}}" class="wa-qr-modal" data-qr-id="{{item.id}}" hidden role="dialog" aria-modal="true" aria-label="QR perangkat">
-  <div class="wa-qr-modal-card">
-    <div class="wa-qr-modal-head"><strong>QR perangkat</strong><button type="button" class="wa-qr-close" data-qr-close="{{item.id}}" aria-label="Tutup">×</button></div>
-    <div id="wa-qr-modal-img-{{item.id}}" class="wa-qr-modal-img"></div>
-    <p class="muted">Pindai kode ini dengan menu Perangkat tertaut di WhatsApp. Kode bisa kedaluwarsa; tekan Perbarui QR bila perlu.</p>
-    <button type="button" class="wd-action" data-qr-refresh="{{item.id}}">Perbarui QR</button>
-  </div>
-</div>
 </div>
 {% endfor %}
 {% if not items %}<div class="empty-state device-empty"><span class="empty-state-icon">▤</span><strong>Belum ada perangkat</strong><p class="muted">{% if owner.consent %}Tambah perangkat, lalu scan QR dari WhatsApp untuk menghubungkannya.{% else %}Aktifkan izin pengirim di atas untuk mulai menambahkan perangkat.{% endif %}</p></div>{% endif %}
@@ -528,7 +519,6 @@ let activeWA=null;
 let waTimer=null;
 let waBusy=false;
 let waDelay=10000;
-const waQrSrc={};
 async function connectWA(id){
   if(waBusy)return;
   const statusNow=document.getElementById('wa-status-'+id);
@@ -575,7 +565,7 @@ async function pollWA(id,start=false){
     const tools=document.getElementById('wa-tools-'+id);
     if(tools)tools.hidden=d.status!=='ready';
     box.replaceChildren();
-        if(d.qr)paintQr(id,d.qr)
+        if(d.qr){const img=document.createElement('img');img.src=d.qr;img.alt='QR WhatsApp';img.style.maxWidth='280px';box.appendChild(img)}
         if(d.error){const p=document.createElement('p');p.textContent='Info: '+d.error;box.appendChild(p)}
     if(r.status===429||d.status==='rate_limited'){
       waDelay=Math.min(120000,Math.max(30000,waDelay*2));
@@ -595,48 +585,6 @@ async function pollWA(id,start=false){
     if(activeWA===id){clearTimeout(waTimer);waTimer=setTimeout(()=>pollWA(id,false),waDelay)}
   }
 }
-function paintQr(id,src){
-  waQrSrc[id]=src;
-  const box=document.getElementById('wa-qr-'+id);
-  if(box){box.replaceChildren();const img=document.createElement('img');img.src=src;img.alt='QR WhatsApp';img.style.maxWidth='280px';box.appendChild(img)}
-  const modalImg=document.getElementById('wa-qr-modal-img-'+id);
-  if(modalImg){modalImg.replaceChildren();const img=document.createElement('img');img.src=src;img.alt='QR WhatsApp';img.style.maxWidth='280px';modalImg.appendChild(img)}
-}
-function openQrModal(id){
-  const modal=document.getElementById('wa-qr-modal-'+id);
-  if(!modal)return;
-  const modalImg=document.getElementById('wa-qr-modal-img-'+id);
-  if(modalImg){
-    if(waQrSrc[id])paintQr(id,waQrSrc[id]);
-    else modalImg.textContent='Meminta QR WhatsApp...';
-  }
-  modal.hidden=false;
-  document.body.classList.add('wa-qr-modal-open');
-  if(!waQrSrc[id])connectWA(id);
-  const close=modal.querySelector('[data-qr-close]');
-  if(close)close.focus();
-}
-function closeQrModal(id){
-  const modal=document.getElementById('wa-qr-modal-'+id);
-  if(!modal)return;
-  modal.hidden=true;
-  if(!document.querySelector('.wa-qr-modal:not([hidden])'))document.body.classList.remove('wa-qr-modal-open');
-}
-document.addEventListener('click',function(event){
-  const qrBox=event.target.closest('[id^="wa-qr-"]:not([id^="wa-qr-modal-"])');
-  if(qrBox && qrBox.querySelector('img')){openQrModal(Number(qrBox.id.split('-').pop()));return}
-  const opener=event.target.closest('[data-qr-open]');
-  if(opener){openQrModal(Number(opener.dataset.qrOpen));return}
-  const closer=event.target.closest('[data-qr-close]');
-  if(closer){closeQrModal(Number(closer.dataset.qrClose));return}
-  const refresh=event.target.closest('[data-qr-refresh]');
-  if(refresh){connectWA(Number(refresh.dataset.qrRefresh));return}
-  if(event.target.classList && event.target.classList.contains('wa-qr-modal'))closeQrModal(Number(event.target.dataset.qrId));
-});
-document.addEventListener('keydown',function(event){
-  if(event.key!=='Escape')return;
-  document.querySelectorAll('.wa-qr-modal:not([hidden])').forEach(function(modal){closeQrModal(Number(modal.dataset.qrId))});
-});
 window.connectWA=connectWA;
 document.querySelectorAll('.wa-connect-btn').forEach(button=>{
   button.addEventListener('click',()=>{

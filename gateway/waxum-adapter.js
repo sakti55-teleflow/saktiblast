@@ -249,7 +249,7 @@ app.get('/session/:id', async (req, res) => {
       q = await waxum('GET', `/sessions/${name}/qr`);
       const codes = q.ok && q.json && Array.isArray(q.json.qr_codes) ? q.json.qr_codes : [];
       if (codes.length) {
-        const qr = await QRCode.toDataURL(codes[0], { errorCorrectionLevel: 'M', margin: 2, width: 320 });
+        const qr = await QRCode.toDataURL(codes[0], { errorCorrectionLevel: 'Q', margin: 4, width: 600 });
         return res.json({ status: 'scan_required', qr, error: null, timeout_seconds: q.json.timeout_seconds || 60 });
       }
       st = await sessionStatus(name);

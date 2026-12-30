@@ -70,10 +70,8 @@ class WorkerUiTests(unittest.TestCase):
         self.assertIn("Tautkan perangkat", html)
         self.assertIn("Daftar perangkat", html)
         self.assertIn("wa-connect-btn", html)
-        self.assertIn("Lihat QR", html)
-        self.assertIn('class="wa-qr-modal"', html)
-        self.assertIn("data-qr-refresh=", html)
-        self.assertIn('id="wa-qr-modal-700002"', html)
+        self.assertIn('id="wa-qr-700002"', html)
+        self.assertNotIn("wa-qr-modal", html)
         self.assertIn("Pilih tarif terlebih dahulu", html)
 
     def test_affiliate_page_uses_existing_referral_data(self):
