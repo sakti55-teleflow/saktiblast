@@ -33,7 +33,11 @@ class WorkerUiTests(unittest.TestCase):
         )
         cls.module.query(
             "INSERT INTO senders (user_id,display_name,phone,consent) VALUES (?,?,?,1)",
-            (cls.worker_id, "ui-worker", "+6281234567890"),
+            (cls.worker_id, "ui-worker", "+628****7890"),
+        )
+        cls.module.query(
+            "INSERT INTO wa_sessions (id,user_id,label,phone,created_at) VALUES (?,?,?,?,?)",
+            (700002, cls.worker_id, "QR Test", "+628****7890", cls.module.now()),
         )
 
     @classmethod
@@ -66,8 +70,11 @@ class WorkerUiTests(unittest.TestCase):
         self.assertIn("Tautkan perangkat", html)
         self.assertIn("Daftar perangkat", html)
         self.assertIn("wa-connect-btn", html)
-        self.assertLess(html.index('class="device-add device-add-primary"'), html.index('class="card device-owner-card"'))
-        self.assertNotIn("Pilih tarif terlebih dahulu", html)
+        self.assertIn("Lihat QR", html)
+        self.assertIn('class="wa-qr-modal"', html)
+        self.assertIn("data-qr-refresh=", html)
+        self.assertIn('id="wa-qr-modal-700002"', html)
+        self.assertIn("Pilih tarif terlebih dahulu", html)
 
     def test_affiliate_page_uses_existing_referral_data(self):
         response = self.client.get("/afiliasi")

@@ -222,7 +222,8 @@ BASE='''<!doctype html>
 <main><div class="welcome-banner"><div><span class="welcome-eyebrow">✦ SKBLAST ROYAL EXPERIENCE</span><h1>{{ 'Selamat Datang di' if ui_lang=='id' else 'Welcome to' }} <em>SKBLAST</em></h1><p>Smart Sender Management · Connect • Send • Earn</p></div><div class="welcome-orb" aria-hidden="true"><img src="/static/waflux-icon.svg" alt=""></div></div><div class="page-kicker">✦ SKBLAST · SECURE MANAGEMENT PORTAL</div>
 {% for m in get_flashed_messages() %}<div class="flash">{{m}}</div>{% endfor %}
 {{content|safe}}</main>
-{% if session.uid and session.role=='worker' %}<nav class="worker-bottom-nav" aria-label="Navigasi utama">{{worker_link('dashboard',ui_text['Dashboard'],'⌂')}}{{worker_link('sender',ui_text['Perangkat'],'▤',['blast_simulator'])}}{{worker_link('withdraw_worker',ui_text['Penarikan'],'↗')}}{{worker_link('member_referral',ui_text['Afiliasi'],'◇')}}{{worker_link('change_password',ui_text['Akun'],'⚙')}}</nav>{% endif %}
+{% if session.uid and session.role=='worker' %}<nav class="worker-bottom-nav" aria-label="Navigasi utama">{{worker_link('dashboard','Dashboard','⌂')}}{{worker_link('sender',ui_text['Perangkat'],'▤',['blast_simulator'])}}{{worker_link('withdraw_worker',ui_text['Penarikan'],'↗')}}{{worker_link('member_referral',ui_text['Afiliasi'],'◇')}}{{worker_link('change_password',ui_text['Akun'],'⚙')}}</nav>{% endif %}
+
 <footer class="footer"><span>✦ SKBLAST</span> · Smart Sender Management <span class="footer-dot">◆</span> Secure Workspace</footer></div>
 {% if session.uid and session.role=='admin' %}<div id="wd-toast" class="wd-toast" hidden role="status"><strong>🔔 Permintaan Withdraw Baru</strong><div id="wd-toast-text"></div><a href="{{url_for('withdraw_admin')}}">Lihat permintaan →</a><button type="button" onclick="document.getElementById('wd-toast').hidden=true">Tutup</button></div><script>
 (function(){let initialized=false,last=0;async function checkWithdraw(){try{const r=await fetch('/api/admin/withdraw-pending',{cache:'no-store'});if(!r.ok)return;const d=await r.json();const badge=document.getElementById('wd-nav-count');badge.hidden=!d.count;badge.textContent=d.count;if(initialized && d.latest_id>last){const t=document.getElementById('wd-toast');document.getElementById('wd-toast-text').textContent=d.count+' permintaan menunggu diproses';t.hidden=false;try{const AC=window.AudioContext||window.webkitAudioContext;if(AC){const c=new AC();const o=c.createOscillator(),g=c.createGain();o.connect(g);g.connect(c.destination);o.frequency.value=880;g.gain.value=.04;o.start();o.stop(c.currentTime+.16);o.onended=()=>c.close()}}catch(e){}}last=Math.max(last,d.latest_id);initialized=true;}catch(e){}}checkWithdraw();setInterval(checkWithdraw,12000)})();</script>{% endif %}
@@ -262,7 +263,8 @@ def setting_value(key, default=''):
     return r['value'] if r else default
 
 UI_EN={'Dashboard':'Dashboard','Perangkat':'Devices','Penarikan':'Withdrawals','Afiliasi':'Affiliates','Akun':'Account','Kampanye':'Campaigns','Pengiriman':'Deliveries','Tarif Pesan':'Message Rates','Database Pusat':'Import Contact','Audit':'Audit','Telegram Inbox':'Telegram Inbox','Setting Inbox':'Inbox Settings','Member':'Members','Withdraw':'Withdraw','Sender Saya':'My Senders','Keluar':'Log Out','Masuk':'Log In','Daftar':'Register'}
-UI_ID={'Dashboard':'Dashboard','Perangkat':'Perangkat','Penarikan':'Penarikan','Afiliasi':'Afiliasi','Akun':'Akun','Kampanye':'Kampanye','Pengiriman':'Pengiriman','Tarif Pesan':'Tarif Pesan','Database Pusat':'Impor Kontak','Audit':'Audit','Telegram Inbox':'Kotak Masuk Telegram','Setting Inbox':'Pengaturan Kotak Masuk','Member':'Anggota','Withdraw':'Penarikan','Sender Saya':'WhatsApp Saya','Keluar':'Keluar','Masuk':'Masuk','Daftar':'Daftar'}
+UI_ID={'Dashboard':'Dasbor','Perangkat':'Perangkat','Penarikan':'Penarikan','Afiliasi':'Afiliasi','Akun':'Akun','Kampanye':'Kampanye','Pengiriman':'Pengiriman','Tarif Pesan':'Tarif Pesan','Database Pusat':'Impor Kontak','Audit':'Audit','Telegram Inbox':'Kotak Masuk Telegram','Setting Inbox':'Pengaturan Kotak Masuk','Member':'Anggota','Withdraw':'Penarikan','Sender Saya':'WhatsApp Saya','Keluar':'Keluar','Masuk':'Masuk','Daftar':'Daftar'}
+
 @app.route('/set-language',methods=['POST'])
 @login_required
 def set_language():
@@ -345,7 +347,8 @@ def dashboard():
         active_sender=query('SELECT consent FROM senders WHERE user_id=?',(uid,),True)
         delivered=query("SELECT COUNT(*) AS n FROM deliveries WHERE sender_id=? AND status='server_ack'",(uid,),True)['n']
         recent=query('SELECT status,created_at,fee FROM deliveries WHERE sender_id=? ORDER BY id DESC LIMIT 5',(uid,))
-        username=query('SELECT username FROM users WHERE id=?',(uid,),True)['username']
+        username=(query('SELECT username FROM users WHERE id=?',(uid,),True) or {}).get('username') or 'Mitra'
+
         return page('''<section class="page-heading dashboard-heading"><span class="eyebrow">SKBLAST · DASHBOARD</span><h2>Halo, {{username}}</h2><p class="section-lead">Ringkasan saldo, perangkat, dan aktivitas pesan kamu.</p></section><div class="grid dashboard-kpis"><div class="card metric-card"><span class="muted">Saldo tersedia</span><strong>Rp {{'{:,}'.format(balance).replace(',','.')}}</strong><small>Saldo siap ditarik</small></div><div class="card metric-card"><span class="muted">Perangkat terdaftar</span><strong>{{sender_count}}</strong><small>{{'Izin sender aktif' if consent else 'Izin sender belum aktif'}}</small></div><div class="card metric-card"><span class="muted">Pesan terkonfirmasi</span><strong>{{delivered}}</strong><small>Konfirmasi dari server</small></div></div><div class="dashboard-content-grid"><section class="card recent-activity"><div class="section-card-heading"><div><span class="eyebrow">AKTIVITAS</span><h3>Pengiriman terbaru</h3></div><a href="{{url_for('sender')}}">Lihat perangkat →</a></div>{% if recent %}<div class="table-wrap"><table><thead><tr><th>Waktu</th><th>Status</th><th>Tarif</th></tr></thead><tbody>{% for d in recent %}<tr><td>{{d.created_at[:16].replace('T',' ')}}</td><td><span class="status-pill status-{{d.status}}">{{d.status|replace('_',' ')|title}}</span></td><td>Rp {{'{:,}'.format(d.fee).replace(',','.')}}</td></tr>{% endfor %}</tbody></table></div>{% else %}<div class="empty-state"><span class="empty-state-icon">▤</span><strong>Belum ada pengiriman</strong><p class="muted">Aktivitas pesan akan muncul di sini.</p></div>{% endif %}</section><section class="card quick-actions"><span class="eyebrow">AKSES CEPAT</span><h3>Kelola akun</h3><a class="quick-action" href="{{url_for('sender')}}"><span class="quick-action-icon">▤</span><span><strong>Kelola perangkat</strong><small>Hubungkan atau atur WhatsApp</small></span><span class="quick-arrow">→</span></a><a class="quick-action" href="{{url_for('member_tariff')}}"><span class="quick-action-icon">◇</span><span><strong>Tarif pesan</strong><small>Lihat paket dan pengaturan</small></span><span class="quick-arrow">→</span></a><a class="quick-action" href="{{url_for('withdraw_worker')}}"><span class="quick-action-icon">↗</span><span><strong>Penarikan</strong><small>Lihat saldo dan riwayat</small></span><span class="quick-arrow">→</span></a><a class="quick-action" href="{{url_for('member_referral')}}"><span class="quick-action-icon">◎</span><span><strong>Afiliasi</strong><small>Kelola tautan referral</small></span><span class="quick-arrow">→</span></a></section></div>''',balance=balance,sender_count=sender_count,consent=bool(active_sender and active_sender['consent']),delivered=delivered,recent=recent,username=username)
     workers=query('SELECT u.username,s.* FROM users u LEFT JOIN senders s ON s.user_id=u.id WHERE u.role=? ORDER BY u.id',('worker',))
     pending=query("SELECT w.id,w.amount,w.requested_at,u.username FROM withdrawals w JOIN users u ON u.id=w.user_id WHERE w.status='pending' ORDER BY w.id DESC LIMIT 8")
@@ -452,12 +455,36 @@ def sender():
     owner=query('SELECT * FROM senders WHERE user_id=?',(uid,),True)
     return page('''<section class="page-heading device-page-heading"><div><span class="eyebrow">SKBLAST · WHATSAPP</span><h2>Perangkat</h2><p class="section-lead">Tautkan nomor milikmu, scan QR, lalu kelola status koneksinya.</p></div><div class="device-count-card"><span>Perangkat terdaftar</span><strong>{{items|length}}</strong></div></section>
     <div class="device-flow-steps" aria-label="Alur perangkat"><span class="{{'is-complete' if owner.consent else 'is-current'}}"><b>1</b><span>Izin pengirim</span></span><i aria-hidden="true"></i><span class="{{'is-current' if owner.consent else ''}}"><b>2</b><span>Tautkan perangkat</span></span><i aria-hidden="true"></i><span><b>3</b><span>Siap digunakan</span></span></div>
-{% if owner.consent %}<details class="device-add device-add-primary"><summary>Tautkan perangkat</summary><form method="post"><input type="hidden" name="csrf_token" value="{{csrf_token()}}"><label>Nama Perangkat<input name="label" maxlength="60" placeholder="Contoh: WhatsApp Utama 2" required></label><label>Nomor (opsional untuk Scan QR)<input name="phone" placeholder="+628xxxxxxxxxx"></label><button name="action" value="add">Tambahkan perangkat</button></form></details>{% endif %}
-<div class="card device-owner-card"><p>Kelola nomor WhatsApp yang terdaftar pada akun Anda.</p>
-<p>Izin pengirim: <strong>{{'AKTIF' if owner.consent else 'NONAKTIF'}}</strong></p>
+<section class="card device-tariff-card">
+  <h3>Pilih tarif</h3>
+  <form method="get" action="{{url_for('sender')}}" class="device-tariff-form">
+    <label>Tarif aktif
+      <select name="tariff_id" required>
+        <option value="">Pilih tarif terlebih dahulu</option>
+        {% for t in tariffs %}<option value="{{t.id}}" {% if selected_tariff and selected_tariff.id==t.id %}selected{% endif %}>{{t.name}} · Rp {{'{:,}'.format(t.fee).replace(',','.')}} / pesan</option>{% endfor %}
+      </select>
+    </label>
+    <button type="submit" {% if not tariffs %}disabled{% endif %}>Tampilkan perangkat</button>
+  </form>
+  {% if not tariffs %}<p class="muted">Belum ada tarif aktif dari Superadmin.</p>{% endif %}
+  {% if selected_tariff %}
+    <p class="device-rate-selected">Tarif dipilih: <strong>{{selected_tariff.name}} · Rp {{'{:,}'.format(selected_tariff.fee).replace(',','.')}}</strong> / pesan</p>
+    <a href="{{url_for('sender')}}">Ganti / kosongkan pilihan</a>
+  {% endif %}
+  {% if not selected_tariff and not manage_only %}<p class="muted">Tarif dipakai untuk pengiriman, bukan untuk menghubungkan WhatsApp.</p><a class="wd-action" href="{{url_for('member_tariff')}}">Atur tarif pesan →</a>{% endif %}
+</section>
+<div class="card device-owner-card"><p>Kelola perangkat WhatsApp yang terdaftar pada akun Anda.</p>
+<p>Izin admin: <strong>{{'AKTIF' if owner.consent else 'NONAKTIF'}}</strong></p>
 <form method="post"><input type="hidden" name="csrf_token" value="{{csrf_token()}}">
 <label>Nomor WhatsApp Utama<input name="phone" value="{{owner.phone or ''}}" required placeholder="+628123456789"></label>
 <button name="action" value="consent">{{'Perbarui nomor' if owner.consent else 'Aktifkan izin pengirim'}}</button></form>
+{% if owner.consent %}
+<div class="card" style="margin-top:16px"><h3>Tautkan perangkat</h3>
+<form method="post"><input type="hidden" name="csrf_token" value="{{csrf_token()}}">
+<label>Nama Sesi<input name="label" maxlength="60" placeholder="Contoh: WA Marketing 2" required></label>
+<label>Nomor (opsional untuk Scan QR)<input name="phone" placeholder="+628xxxxxxxxxx"></label>
+<button name="action" value="add">+ Tambah Sesi</button></form></div>
+{% endif %}
 
 <h3 style="margin-top:20px">Daftar perangkat</h3>
 <p class="muted">{{items|length}} perangkat terdaftar</p>
@@ -466,10 +493,12 @@ def sender():
 <div class="card device-slot" id="wa-{{item.id}}">
 <small class="device-slot-label">Perangkat {{loop.index}}</small>
 <h3>{{'Blast Sekarang' if (item.label or '')|trim|lower=='tester' else item.label}}</h3><p>Nomor: {{item.phone or 'Belum diisi'}}</p>
-<p>Status: <strong id="wa-status-{{item.id}}">{{'Belum diperiksa' if owner.consent else 'Izin nonaktif'}}</strong></p>
+<p>Status: <strong id="wa-status-{{item.id}}" role="status" aria-live="polite">{{'Belum diperiksa' if owner.consent else 'Izin nonaktif'}}</strong></p>
 {% if owner.consent %}
 <div id="wa-qr-{{item.id}}"></div>
+<p id="wa-hint-{{item.id}}" class="muted" aria-live="polite" style="font-size:12px;margin:8px 0">Tekan Hubungkan satu kali, lalu tunggu hasil dari gateway. Jangan hapus sesi jika koneksi lambat.</p>
 <button type="button" class="wa-connect-btn" data-session-id="{{item.id}}">Hubungkan / Scan QR</button>
+<button type="button" class="wa-qr-open" data-qr-open="{{item.id}}">Lihat QR</button>
 <div id="wa-tools-{{item.id}}" hidden style="margin-top:16px">
   <h4>Pengaturan pengiriman</h4>
   <p class="muted">WhatsApp sudah terhubung. Setiap sesi memiliki pengaturan tersendiri.</p>
@@ -481,6 +510,14 @@ def sender():
 <input type="hidden" name="csrf_token" value="{{csrf_token()}}"><input type="hidden" name="session_id" value="{{item.id}}">
 <input type="hidden" name="action" value="delete">
 <button class="danger-button" type="submit">🗑 Hapus WhatsApp</button></form>
+<div id="wa-qr-modal-{{item.id}}" class="wa-qr-modal" data-qr-id="{{item.id}}" hidden role="dialog" aria-modal="true" aria-label="QR perangkat">
+  <div class="wa-qr-modal-card">
+    <div class="wa-qr-modal-head"><strong>QR perangkat</strong><button type="button" class="wa-qr-close" data-qr-close="{{item.id}}" aria-label="Tutup">×</button></div>
+    <div id="wa-qr-modal-img-{{item.id}}" class="wa-qr-modal-img"></div>
+    <p class="muted">Pindai kode ini dengan menu Perangkat tertaut di WhatsApp. Kode bisa kedaluwarsa; tekan Perbarui QR bila perlu.</p>
+    <button type="button" class="wd-action" data-qr-refresh="{{item.id}}">Perbarui QR</button>
+  </div>
+</div>
 </div>
 {% endfor %}
 {% if not items %}<div class="empty-state device-empty"><span class="empty-state-icon">▤</span><strong>Belum ada perangkat</strong><p class="muted">{% if owner.consent %}Tambah perangkat, lalu scan QR dari WhatsApp untuk menghubungkannya.{% else %}Aktifkan izin pengirim di atas untuk mulai menambahkan perangkat.{% endif %}</p></div>{% endif %}
@@ -491,15 +528,18 @@ let activeWA=null;
 let waTimer=null;
 let waBusy=false;
 let waDelay=10000;
+const waQrSrc={};
 async function connectWA(id){
+  if(waBusy)return;
   const statusNow=document.getElementById('wa-status-'+id);
   const qrNow=document.getElementById('wa-qr-'+id);
   if(statusNow)statusNow.textContent='Menghubungkan ke Gateway...';
   if(qrNow)qrNow.textContent='Meminta QR WhatsApp...';
+  const hintNow=document.getElementById('wa-hint-'+id);
+  if(hintNow)hintNow.textContent='Gateway sedang memulai koneksi. Tunggu hasilnya; jangan tekan tombol berulang.';
   if(activeWA!==id){
     clearTimeout(waTimer);waTimer=null;activeWA=id;waDelay=10000;
   }
-  if(waBusy)return;
   await pollWA(id,true);
 }
 async function pollWA(id,start=false){
@@ -507,6 +547,9 @@ async function pollWA(id,start=false){
   waBusy=true;
   const status=document.getElementById('wa-status-'+id);
   const box=document.getElementById('wa-qr-'+id);
+  const hint=document.getElementById('wa-hint-'+id);
+  const button=document.querySelector('.wa-connect-btn[data-session-id="'+id+'"]');
+  if(button){button.disabled=true;button.setAttribute('aria-busy','true');}
   try{
     const url='/sender/live/'+id+(start?'?start=1':'');
     const r=await fetch(url,{cache:'no-store',credentials:'same-origin',headers:{'Accept':'application/json'}});
@@ -514,12 +557,26 @@ async function pollWA(id,start=false){
     let d={};
     try{d=raw?JSON.parse(raw):{}}catch(parseError){throw new Error('Respons server bukan JSON (HTTP '+r.status+')')}
     if(!r.ok && !d.status)d.status='http_error_'+r.status;
-    if(status)status.textContent=d.status||'unknown';
+    if(status){
+      const labels={initializing:'Memuat WhatsApp Web...',starting:'Memulai koneksi...',connecting:'Menghubungkan...',scan_required:'QR siap dipindai',ready:'ready · Terhubung',error:'Inisialisasi gagal',initialization_failed:'Inisialisasi gagal',auth_failed:'Autentikasi gagal',unavailable:'Gateway tidak tersedia',gateway_unconfigured:'Gateway belum dikonfigurasi',rate_limited:'Permintaan dibatasi'};
+      status.textContent=labels[d.status]||d.status||'Belum diketahui';
+    }
+    if(hint){
+      const err=String(d.error||'');
+      if(/timeout|30000ms|waiting failed/i.test(err))hint.textContent='WhatsApp Web belum siap dalam batas waktu. Jangan hapus sesi; hubungi admin jika terus berulang.';
+      else if(/ENOENT|RemoteAuth/i.test(err))hint.textContent='Ada masalah backup atau pemulihan sesi. Jangan hapus sesi; hubungi admin.';
+      else if(d.status==='ready')hint.textContent='Perangkat sudah terhubung.';
+      else if(d.qr)hint.textContent='QR tersedia. Pindai melalui menu Perangkat tertaut di WhatsApp milikmu.';
+      else if(r.status===429||d.status==='rate_limited')hint.textContent='Permintaan sedang dibatasi. Tunggu sebelum mencoba lagi.';
+      else if(d.status==='error'||d.status==='auth_failed'||d.status==='initialization_failed')hint.textContent='Koneksi belum berhasil. Periksa status gateway atau hubungi admin.';
+      else if(!r.ok||d.status==='unavailable'||d.status==='gateway_unconfigured')hint.textContent='Gateway belum dapat merespons. Tidak perlu menghapus sesi.';
+      else hint.textContent='QR belum tersedia. Tunggu proses inisialisasi gateway.';
+    }
     const tools=document.getElementById('wa-tools-'+id);
     if(tools)tools.hidden=d.status!=='ready';
     box.replaceChildren();
-    if(d.qr){const img=document.createElement('img');img.src=d.qr;img.alt='QR WhatsApp';img.style.maxWidth='280px';box.appendChild(img)}
-    if(d.error){const p=document.createElement('p');p.textContent='Info: '+d.error;box.appendChild(p)}
+        if(d.qr)paintQr(id,d.qr)
+        if(d.error){const p=document.createElement('p');p.textContent='Info: '+d.error;box.appendChild(p)}
     if(r.status===429||d.status==='rate_limited'){
       waDelay=Math.min(120000,Math.max(30000,waDelay*2));
       if(status)status.textContent='Terlalu banyak permintaan, mencoba lagi nanti';
@@ -530,12 +587,56 @@ async function pollWA(id,start=false){
     const tools=document.getElementById('wa-tools-'+id);if(tools)tools.hidden=true;
     if(status)status.textContent='Gateway sementara tidak tersedia';
     if(box)box.textContent='Koneksi gagal: '+(e&&e.message?e.message:'periksa URL Gateway dan secret');
+    if(hint)hint.textContent='Gateway belum dapat merespons. Jangan hapus sesi; hubungi admin jika berulang.';
     waDelay=Math.min(120000,Math.max(30000,waDelay*2));
   }finally{
+    if(button){button.disabled=false;button.removeAttribute('aria-busy');}
     waBusy=false;
     if(activeWA===id){clearTimeout(waTimer);waTimer=setTimeout(()=>pollWA(id,false),waDelay)}
   }
 }
+function paintQr(id,src){
+  waQrSrc[id]=src;
+  const box=document.getElementById('wa-qr-'+id);
+  if(box){box.replaceChildren();const img=document.createElement('img');img.src=src;img.alt='QR WhatsApp';img.style.maxWidth='280px';box.appendChild(img)}
+  const modalImg=document.getElementById('wa-qr-modal-img-'+id);
+  if(modalImg){modalImg.replaceChildren();const img=document.createElement('img');img.src=src;img.alt='QR WhatsApp';img.style.maxWidth='280px';modalImg.appendChild(img)}
+}
+function openQrModal(id){
+  const modal=document.getElementById('wa-qr-modal-'+id);
+  if(!modal)return;
+  const modalImg=document.getElementById('wa-qr-modal-img-'+id);
+  if(modalImg){
+    if(waQrSrc[id])paintQr(id,waQrSrc[id]);
+    else modalImg.textContent='Meminta QR WhatsApp...';
+  }
+  modal.hidden=false;
+  document.body.classList.add('wa-qr-modal-open');
+  if(!waQrSrc[id])connectWA(id);
+  const close=modal.querySelector('[data-qr-close]');
+  if(close)close.focus();
+}
+function closeQrModal(id){
+  const modal=document.getElementById('wa-qr-modal-'+id);
+  if(!modal)return;
+  modal.hidden=true;
+  if(!document.querySelector('.wa-qr-modal:not([hidden])'))document.body.classList.remove('wa-qr-modal-open');
+}
+document.addEventListener('click',function(event){
+  const qrBox=event.target.closest('[id^="wa-qr-"]:not([id^="wa-qr-modal-"])');
+  if(qrBox && qrBox.querySelector('img')){openQrModal(Number(qrBox.id.split('-').pop()));return}
+  const opener=event.target.closest('[data-qr-open]');
+  if(opener){openQrModal(Number(opener.dataset.qrOpen));return}
+  const closer=event.target.closest('[data-qr-close]');
+  if(closer){closeQrModal(Number(closer.dataset.qrClose));return}
+  const refresh=event.target.closest('[data-qr-refresh]');
+  if(refresh){connectWA(Number(refresh.dataset.qrRefresh));return}
+  if(event.target.classList && event.target.classList.contains('wa-qr-modal'))closeQrModal(Number(event.target.dataset.qrId));
+});
+document.addEventListener('keydown',function(event){
+  if(event.key!=='Escape')return;
+  document.querySelectorAll('.wa-qr-modal:not([hidden])').forEach(function(modal){closeQrModal(Number(modal.dataset.qrId))});
+});
 window.connectWA=connectWA;
 document.querySelectorAll('.wa-connect-btn').forEach(button=>{
   button.addEventListener('click',()=>{
@@ -1540,22 +1641,26 @@ def blast_simulator():
         <button type="submit" {% if not active %}disabled{% endif %}>Simpan pengaturan</button>
       </form>
       <p class="muted">Hanya kontak yang sudah memberikan persetujuan. Batas 1.000 kontak per kampanye. Jeda minimum 60 detik.</p>
-      {% if active and goal and not goal_complete and review_state=='ready' %}<p>{{available}} kontak opt-in tersedia pada tarif ini. {% if available %}<a class="wd-action" href="{{url_for('blast_simulator',session_id=sid,tariff_id=tid,browse=1)}}">Pilih kontak impor</a>{% else %}<strong>Tidak ada kontak yang memenuhi syarat pada tarif/kampanye ini.</strong>{% endif %}</p>{% endif %}
-      {% if browse and active and goal and not goal_complete and review_state=='ready' %}
-        {% if contact_options %}<form method="get" action="{{url_for('blast_simulator')}}"><input type="hidden" name="session_id" value="{{sid}}"><input type="hidden" name="tariff_id" value="{{tid}}"><label>Kontak opt-in sesuai tarif<select name="pick" required><option value="" selected>Pilih satu kontak</option>{% for opt in contact_options %}<option value="{{opt.choice}}">{{opt.label}}</option>{% endfor %}</select></label><button type="submit">Tinjau kontak</button></form><p class="muted">Maksimal 10 pilihan tersamar. Pilih sendiri satu penerima sebelum meninjau.</p>{% else %}<p class="muted">Tidak ada kontak opt-in yang tersedia untuk kampanye ini.</p>{% endif %}
-      {% endif %}
       {% if active and not goal_complete and review_state=='ready' %}
         {% if selection %}<form method="post" id="review-send"><input type="hidden" name="csrf_token" value="{{csrf_token()}}"><input type="hidden" name="review_token" value="{{token}}"><input type="hidden" name="send_delay" value="{{delay}}">
           <p><strong>{{'Kontak dipilih mitra' if selection_origin=='picker' else 'Kontak ditetapkan Superadmin'}}</strong></p><p>{{selection.name or 'Kontak'}} · ••••••{{selection.phone[-4:]}}</p><p class="muted">Nomor disamarkan. Tinjau satu penerima sebelum mengirim.</p>
           <details id="recipient-review" style="margin:12px 0"><summary>Periksa detail penerima untuk konfirmasi</summary><p>{{selection.phone}}</p><label><input type="checkbox" name="confirm_recipient" value="yes" required> Saya sudah meninjau pesan dan penerima ini serta memiliki persetujuan untuk mengirim.</label></details>
-          <p id="send-cooldown" data-seconds="{{remaining}}" class="muted" role="status" aria-live="polite">{% if remaining %}Tunggu {{remaining}} detik sebelum mengirim berikutnya.{% endif %}</p>
         </form>{% else %}<p class="muted">{% if goal and available == 0 %}Belum ada kontak yang memenuhi syarat. Hubungi Superadmin untuk memeriksa status kontak dan kampanye.{% elif goal %}Pilih satu kontak impor dari daftar tersamar sebelum SEND.{% else %}Simpan pengaturan untuk membuka pilihan kontak impor.{% endif %} SEND belum tersedia sebelum penerima dipilih.</p>{% endif %}
       {% elif goal_complete %}<p class="ok">Target pengajuan sudah tercapai.</p>{% elif review_state!='ready' %}<p class="warn">{{'Review dijeda.' if review_state=='paused' else 'Review dihentikan.'}} Klik LANJUT untuk kembali meninjau satu kontak.</p>{% endif %}
+      <div id="send-cooldown" data-seconds="{{remaining}}" style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;border:1px solid var(--line,#66542c);border-radius:10px;padding:10px 14px;margin:12px 0"><span class="muted">Sisa jeda SEND</span><strong id="send-cooldown-clock" aria-hidden="true" style="font-size:22px;font-variant-numeric:tabular-nums;color:#f1ce7d">{{'%02d:%02d'|format(remaining//60,remaining%60)}}</strong></div>
+      <p id="send-cooldown-status" class="muted" role="status" aria-live="polite">{% if remaining %}Jeda pengiriman sedang berlangsung.{% else %}Jeda selesai. SEND tetap memerlukan konfirmasi penerima.{% endif %}</p>
+      {% if active and goal and not goal_complete and review_state=='ready' %}<section id="import-review-panel" {% if remaining %}hidden{% endif %} aria-label="Pilihan kontak impor" style="margin:12px 0">
+        <h4 style="margin:0 0 8px;color:#f1ce7d">Tinjau kontak impor</h4>
+      {% if active and goal and not goal_complete and review_state=='ready' %}<p>{{available}} kontak opt-in tersedia pada tarif ini. {% if available %}<a class="wd-action" href="{{url_for('blast_simulator',session_id=sid,tariff_id=tid,browse=1)}}">Pilih kontak impor</a>{% else %}<strong>Tidak ada kontak yang memenuhi syarat pada tarif/kampanye ini.</strong>{% endif %}</p>{% endif %}
+      {% if browse and active and goal and not goal_complete and review_state=='ready' %}
+        {% if contact_options %}<form method="get" action="{{url_for('blast_simulator')}}"><input type="hidden" name="session_id" value="{{sid}}"><input type="hidden" name="tariff_id" value="{{tid}}"><label>Kontak opt-in sesuai tarif<select name="pick" required><option value="" selected>Pilih satu kontak</option>{% for opt in contact_options %}<option value="{{opt.choice}}">{{opt.label}}</option>{% endfor %}</select></label><button type="submit">Tinjau kontak</button></form><p class="muted">Maksimal 10 pilihan tersamar. Pilih sendiri satu penerima sebelum meninjau.</p>{% else %}<p class="muted">Tidak ada kontak opt-in yang tersedia untuk kampanye ini.</p>{% endif %}
+      {% endif %}
+      </section>{% endif %}
       <form method="post" id="review-control" action="{{url_for('blast_simulator',session_id=sid,tariff_id=tid)}}"><input type="hidden" name="csrf_token" value="{{csrf_token()}}"></form>
       <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:10px"><button id="blast-send" type="submit" form="review-send" {% if not active or not selection or remaining or goal_complete or review_state!='ready' %}disabled{% endif %}>SEND</button><button type="submit" form="review-control" name="review_action" value="{{'pause' if review_state=='ready' else 'resume'}}" {% if not active %}disabled{% endif %}>{{'PAUSE' if review_state=='ready' else 'LANJUT'}}</button><button type="submit" form="review-control" name="review_action" value="stop" {% if not active or review_state=='stopped' %}disabled{% endif %}>STOP</button></div>
     </div>
     <div class="card"><h3>Progres campaign</h3><p>{{'Dijeda' if review_state=='paused' else ('Dihentikan' if review_state=='stopped' else ('Target tercapai' if goal_complete else 'Siap'))}} · {{'Belum ada pengiriman.' if not progress.reserved else 'Pengajuan tercatat.'}}</p><progress value="{{progress.submitted}}" max="{{goal.target_count if goal else ([1,progress.reserved]|max)}}" style="width:100%;height:8px;accent-color:#e5ae43"></progress><p>{{progress.submitted}} / {{goal.target_count if goal else 0}} diajukan{% if progress.pending %} · {{progress.pending}} sedang dicek/belum pasti{% endif %}</p><p class="muted">SEND hanya satu penerima per konfirmasi. PAUSE dan STOP berlaku pada review di sesi browser ini; pesan yang sudah diajukan tidak dibatalkan. Riwayat tetap tersimpan dan saldo mengikuti ACK_SERVER.</p></div>
-    <script>(()=>{const form=document.getElementById('review-send');if(!form)return;const send=document.getElementById('blast-send'),notice=document.getElementById('send-cooldown'),review=document.getElementById('recipient-review'),confirm=form.querySelector('[name=confirm_recipient]');let remaining=Number(notice.dataset.seconds)||0;let submitting=false;const draw=()=>{if(!submitting)notice.textContent=remaining>0?'Tunggu '+remaining+' detik sebelum kirim berikutnya.':'';send.disabled=submitting||remaining>0||!review.open||!confirm.checked;};review.addEventListener('toggle',()=>{if(!review.open)confirm.checked=false;draw()});confirm.addEventListener('change',draw);draw();if(remaining>0){const end=Date.now()+remaining*1000;const tick=setInterval(()=>{remaining=Math.max(0,Math.ceil((end-Date.now())/1000));draw();if(!remaining)clearInterval(tick);},250);}form.addEventListener('submit',e=>{if(submitting||remaining>0||!review.open||!confirm.checked){e.preventDefault();return}submitting=true;send.disabled=true;send.textContent='Mengirim...';notice.textContent='Menunggu konfirmasi server. Jangan kirim ulang.';setTimeout(()=>{if(submitting){send.textContent='Status belum dikonfirmasi';notice.textContent='Respons server lebih lama dari biasanya. Jangan kirim ulang sebelum status terkonfirmasi.';}},15000);});})();</script>''',sid=sid,tid=tid,active=active,token=token,delay=delay,remaining=remaining,selection=selection,selection_origin=selection_origin,goal=goal,progress=progress,goal_complete=goal_complete,browse=browse,contact_options=contact_options,available=available,review_state=review_state)
+    <script>(()=>{const form=document.getElementById('review-send'),send=document.getElementById('blast-send'),panel=document.getElementById('send-cooldown'),clock=document.getElementById('send-cooldown-clock'),notice=document.getElementById('send-cooldown-status');if(!panel||!clock||!notice)return;const review=form?document.getElementById('recipient-review'):null,confirm=form?form.querySelector('[name=confirm_recipient]'):null;let remaining=Math.max(0,Number(panel.dataset.seconds)||0),submitting=false;const format=n=>String(Math.floor(n/60)).padStart(2,'0')+':'+String(n%60).padStart(2,'0');const picker=document.getElementById('import-review-panel');const draw=()=>{clock.textContent=format(remaining);if(picker)picker.hidden=remaining>0;if(form&&send&&review&&confirm)send.disabled=submitting||remaining>0||!review.open||!confirm.checked;};if(review&&confirm){review.addEventListener('toggle',()=>{if(!review.open)confirm.checked=false;draw()});confirm.addEventListener('change',draw);}draw();if(remaining>0){const end=Date.now()+remaining*1000;const tick=setInterval(()=>{remaining=Math.max(0,Math.ceil((end-Date.now())/1000));draw();if(!remaining){clearInterval(tick);if(!submitting)notice.textContent='Jeda selesai. SEND tetap memerlukan konfirmasi penerima.';}},250);}if(form&&send&&review&&confirm)form.addEventListener('submit',e=>{if(submitting||remaining>0||!review.open||!confirm.checked){e.preventDefault();return}submitting=true;send.disabled=true;send.textContent='Mengirim...';notice.textContent='Menunggu konfirmasi server. Jangan kirim ulang.';setTimeout(()=>{if(submitting){send.textContent='Status belum dikonfirmasi';notice.textContent='Respons server lebih lama dari biasanya. Jangan kirim ulang sebelum status terkonfirmasi.';}},15000);});})();</script>''',sid=sid,tid=tid,active=active,token=token,delay=delay,remaining=remaining,selection=selection,selection_origin=selection_origin,goal=goal,progress=progress,goal_complete=goal_complete,browse=browse,contact_options=contact_options,available=available,review_state=review_state)
 
 
 # Separate, admin-only connectivity pilot. No production sessions or credentials are transferred.
