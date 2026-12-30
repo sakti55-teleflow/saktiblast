@@ -403,3 +403,87 @@ a.brand::before, a.worker-brand::before, .login-emblem::before {
   mix-blend-mode: normal;
   filter: url("/static/skblast-logo-alpha.svg#knockout");
 }
+
+/* Superadmin sidebar colors override the legacy inline gold CSS; keep its behavior/layout intact. */
+.signed-in .sk-sidebar .sidebar-group > summary {
+  color: #eeeeef !important;
+}
+.signed-in .sk-sidebar .sidebar-group > summary:hover {
+  background-color: #b623381f !important;
+  border-color: #a52a3d66 !important;
+  color: #fff !important;
+}
+.signed-in .sk-sidebar .sidebar-group[open] > summary {
+  background-color: #b623381a !important;
+  border-color: #a52a3d55 !important;
+  color: #ff8792 !important;
+}
+.signed-in .sk-sidebar .sidebar-icon {
+  color: #ff7180 !important;
+}
+.signed-in .sk-sidebar .sidebar-chevron {
+  color: #ccccd1 !important;
+}
+.signed-in .sk-sidebar .sidebar-submenu {
+  border-left-color: #9f2b3c77 !important;
+}
+.signed-in .sk-sidebar a.sidebar-link,
+.signed-in .sk-sidebar a.sidebar-link:first-child {
+  color: #eeeeef !important;
+}
+.signed-in .sk-sidebar .sidebar-submenu .sidebar-icon {
+  color: #df6475 !important;
+}
+.signed-in .sk-sidebar a.sidebar-link:hover,
+.signed-in .sk-sidebar a.sidebar-link:first-child:hover {
+  color: #fff !important;
+  background: #a925381f !important;
+  border-color: #b62c4055 !important;
+  box-shadow: none !important;
+}
+.signed-in .sk-sidebar a.sidebar-link.is-active,
+.signed-in .sk-sidebar a.sidebar-link.is-active:first-child {
+  color: #fff !important;
+  background: linear-gradient(100deg, #791b2b, #281218) !important;
+  border-color: #c83149a0 !important;
+  box-shadow: inset 3px 0 #ed4057 !important;
+}
+.signed-in .sk-sidebar a.sidebar-link.is-active .sidebar-icon {
+  color: #fff !important;
+}
+.signed-in .sk-sidebar .sidebar-logout {
+  border-top-color: #a62b3f55 !important;
+}
+.signed-in .sk-sidebar .sidebar-logout a.sidebar-link {
+  color: #ff8792 !important;
+}
+.signed-in .sk-sidebar summary:focus-visible,
+.signed-in .sk-sidebar a:focus-visible,
+.signed-in .sidebar-collapse-toggle:focus-visible {
+  outline-color: #ff6476 !important;
+}
+.signed-in .sidebar-heading {
+  border-bottom-color: #a62b3f66 !important;
+}
+.signed-in .sidebar-collapse-toggle {
+  color: #f5f5f6 !important;
+  background: #5d1a2a55 !important;
+  border-color: #b42c4277 !important;
+}
+.signed-in .sidebar-collapse-toggle:hover {
+  background: #90213888 !important;
+}
+.signed-in .sk-sidebar {
+  scrollbar-color: #733142 transparent !important;
+}
+.sidebar-collapsed .sk-sidebar .sidebar-group[open] > summary {
+  color: #ff8792 !important;
+  border-color: #c8314966 !important;
+}
+.signed-in .sk-sidebar .sidebar-group-count {
+  background: #c9172f !important;
+  color: #fff !important;
+}
+/* Remaining template-only gold progress/readout accents. */
+[style*="color:#f1ce7d"] { color: #ff8792 !important; }
+[style*="accent-color:#e5ae43"] { accent-color: #d52b42 !important; }
