@@ -461,7 +461,7 @@ def sender():
 {% if owner.consent %}
 <div class="device-owner-status">Izin admin: <strong>AKTIF</strong>
 <form method="post"><input type="hidden" name="csrf_token" value="{{csrf_token()}}">
-<label>Perbarui nomor<input name="phone" value="{{owner.phone or ''}}" required placeholder="+628****6789"></label>
+<label>Perbarui nomor<input name="phone" required placeholder="+628****6789"></label>
 <button name="action" value="consent">Perbarui</button></form></div>
 {% else %}
 <div class="card device-owner-card"><p>Kelola perangkat WhatsApp yang terdaftar pada akun Anda.</p>
