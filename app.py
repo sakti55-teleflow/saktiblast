@@ -1057,7 +1057,7 @@ def wa_create_session():
     if not owner or not owner['consent']:
         if (data.get('consent') or '') != '1':
             return jsonify({'ok':False,'error':'Aktifkan izin pengirim dahulu.'}),403
-        query('INSERT INTO senders (user_id,display_name,phone,consent,consent_at,connection_status) VALUES (?,?,NULL,1,?,"not_connected") ON CONFLICT(user_id) DO UPDATE SET consent=1,consent_at=excluded.consent_at,revoked_at=NULL,deleted_at=NULL,phone=NULL',(uid,'AKUN',now()))
+        query('INSERT INTO senders (user_id,display_name,phone,consent,consent_at,connection_status) VALUES (?,?,NULL,1,?,?) ON CONFLICT(user_id) DO UPDATE SET consent=1,consent_at=excluded.consent_at,revoked_at=NULL,deleted_at=NULL,phone=NULL',(uid,'AKUN',now(),'not_connected'))
         owner={'consent':1,'phone':None}
     if not label:
         return jsonify({'ok':False,'error':'Nama perangkat wajib.'}),400
