@@ -218,6 +218,9 @@ class AutoBlastWorkerTests(unittest.TestCase):
         self.assertIn('id="wa-modal-pair-form"', page)
         self.assertIn('id="wa-add-device"', page)
         self.assertNotIn('value="add"', page)
+        self.assertIn('device-owner-status', page)
+        self.assertIn('Perbarui nomor', page)
+        self.assertNotIn('Nomor WhatsApp Utama<input', page)
         self.assertLess(page.index('id="wa-modal"'), len(page))
         self.assertLess(page.index('Daftar perangkat'), page.index('Pilih tarif'))
 

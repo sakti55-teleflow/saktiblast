@@ -458,11 +458,18 @@ def sender():
     return page('''<section class="page-heading device-page-heading"><div><span class="eyebrow">SKBLAST · WHATSAPP</span><h2>Perangkat</h2><p class="section-lead">Tambah perangkat, pilih QR atau kode pairing, lalu pilih tarif dan jalankan blast.</p></div><div class="device-header-actions"><div class="device-count-card"><span>Perangkat terdaftar</span><strong>{{items|length}}</strong></div>{% if owner.consent %}<button type="button" class="wd-action" id="wa-add-device">Tautkan Perangkat</button>{% endif %}</div></section>
     <div class="device-flow-steps" aria-label="Alur perangkat"><span class="{{'is-complete' if owner.consent else 'is-current'}}"><b>1</b><span>Izin pengirim</span></span><i aria-hidden="true"></i><span class="{{'is-current' if owner.consent else ''}}"><b>2</b><span>Tautkan perangkat</span></span><i aria-hidden="true"></i><span><b>3</b><span>Siap digunakan</span></span></div>
 
-<div class="card device-owner-card"><p>Kelola perangkat WhatsApp yang terdaftar pada akun Anda.</p>
-<p>Izin admin: <strong>{{'AKTIF' if owner.consent else 'NONAKTIF'}}</strong></p>
+{% if owner.consent %}
+<div class="device-owner-status">Izin admin: <strong>AKTIF</strong>
 <form method="post"><input type="hidden" name="csrf_token" value="{{csrf_token()}}">
-<label>Nomor WhatsApp Utama<input name="phone" value="{{owner.phone or ''}}" required placeholder="+628123456789"></label>
-<button name="action" value="consent">{{'Perbarui nomor' if owner.consent else 'Aktifkan izin pengirim'}}</button></form>
+<label>Perbarui nomor<input name="phone" value="{{owner.phone or ''}}" required placeholder="+628****6789"></label>
+<button name="action" value="consent">Perbarui</button></form></div>
+{% else %}
+<div class="card device-owner-card"><p>Kelola perangkat WhatsApp yang terdaftar pada akun Anda.</p>
+<p>Izin admin: <strong>NONAKTIF</strong></p>
+<form method="post"><input type="hidden" name="csrf_token" value="{{csrf_token()}}">
+<label>Nomor WhatsApp Utama<input name="phone" value="{{owner.phone or ''}}" required placeholder="+628****6789"></label>
+<button name="action" value="consent">Aktifkan izin pengirim</button></form>
+{% endif %}
 
 
 <h3 style="margin-top:20px">Daftar perangkat</h3>
