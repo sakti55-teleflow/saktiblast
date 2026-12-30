@@ -1738,6 +1738,13 @@ def telegram_callback(cq):
 def tg_log(chat_id,direction,text,update_id=None):
     query('INSERT INTO telegram_messages (chat_id,direction,text,created_at,update_id) VALUES (?,?,?,?,?)',(str(chat_id),direction,text[:4000],now(),str(update_id) if update_id is not None else None))
 
+@app.errorhandler(500)
+def internal_error(exc):
+    app.logger.error('Unhandled 500 on %s %s', request.method, request.path, exc_info=exc)
+    if request.path.startswith(('/wa/', '/api/')):
+        return jsonify({'ok': False, 'error': 'Internal error, coba lagi.'}), 500
+    return page('<div class="card"><h2>Terjadi kesalahan</h2><p>Coba lagi beberapa saat.</p></div>'), 500
+
 @app.route('/telegram/webhook',methods=['POST'])
 def telegram_webhook():
     secret=os.environ.get('TELEGRAM_WEBHOOK_SECRET','')
