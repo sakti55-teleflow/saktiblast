@@ -218,11 +218,35 @@ class AutoBlastWorkerTests(unittest.TestCase):
         self.assertIn('id="wa-modal-pair-form"', page)
         self.assertIn('id="wa-add-device"', page)
         self.assertNotIn('value="add"', page)
-        self.assertIn('device-owner-status', page)
-        self.assertIn('Perbarui nomor', page)
+        self.assertNotIn('device-owner-card', page)
         self.assertNotIn('Nomor WhatsApp Utama<input', page)
+        self.assertIn('name="consent"', page)
         self.assertLess(page.index('id="wa-modal"'), len(page))
         self.assertLess(page.index('Daftar perangkat'), page.index('Pilih tarif'))
+
+    def test_wa_sessions_consent_without_owner_number(self):
+        client = self.core.app.test_client()
+        with client.session_transaction() as sess:
+            sess.clear()
+            sess['uid'] = 7001
+            sess['role'] = 'worker'
+            sess['ui_lang'] = 'id'
+        self.core.query('UPDATE senders SET consent=0, phone=NULL WHERE user_id=7001')
+        page = client.get('/sender').get_data(as_text=True)
+        self.assertIn('id="wa-add-device"', page)
+        self.assertNotIn('device-owner-card', page)
+        token = re.search(r'name="csrf_token" value="([^"]+)"', page).group(1)
+        response = client.post('/wa/sessions', data={
+            'csrf_token': token, 'label': 'Tanpa Nomor', 'method': 'qr', 'consent': '1',
+        })
+        self.assertEqual(response.status_code, 200)
+        data = response.get_json()
+        self.assertTrue(data['ok'])
+        row = self.core.query('SELECT consent,phone FROM senders WHERE user_id=7001', (), True)
+        self.assertEqual(row['consent'], 1)
+        self.assertIsNone(row['phone'])
+        session = self.core.query('SELECT id FROM wa_sessions WHERE user_id=7001 AND label=?', ('Tanpa Nomor',), True)
+        self.assertIsNotNone(session)
 
     def test_wa_sessions_create_and_validate(self):
         client = self.core.app.test_client()
