@@ -204,6 +204,51 @@ class AutoBlastWorkerTests(unittest.TestCase):
             sess['role'] = 'admin'
         self.assertEqual(client.get('/auto-blast').status_code, 403)
 
+    def test_sender_page_has_connect_modal_and_tariff_order(self):
+        client = self.core.app.test_client()
+        with client.session_transaction() as sess:
+            sess.clear()
+            sess['uid'] = 7001
+            sess['role'] = 'worker'
+            sess['ui_lang'] = 'id'
+        page = client.get('/sender').get_data(as_text=True)
+        self.assertIn('id="wa-modal"', page)
+        self.assertIn('Pilih Metode Tautan', page)
+        self.assertIn('id="wa-modal-create-form"', page)
+        self.assertIn('id="wa-modal-pair-form"', page)
+        self.assertIn('id="wa-add-device"', page)
+        self.assertNotIn('value="add"', page)
+        self.assertLess(page.index('id="wa-modal"'), len(page))
+        self.assertLess(page.index('Daftar perangkat'), page.index('Pilih tarif'))
+
+    def test_wa_sessions_create_and_validate(self):
+        client = self.core.app.test_client()
+        with client.session_transaction() as sess:
+            sess.clear()
+            sess['uid'] = 7001
+            sess['role'] = 'worker'
+            sess['ui_lang'] = 'id'
+        page = client.get('/sender').get_data(as_text=True)
+        token = re.search(r'name="csrf_token" value="([^"]+)"', page).group(1)
+        qr = client.post('/wa/sessions', data={
+            'csrf_token': token, 'label': 'Modal QR', 'method': 'qr',
+        })
+        self.assertEqual(qr.status_code, 200)
+        qr_data = qr.get_json()
+        self.assertTrue(qr_data['ok'])
+        self.assertTrue(str(qr_data['id']).isdigit())
+        pair = client.post('/wa/sessions', data={
+            'csrf_token': token, 'label': 'Modal Code', 'phone': '+6281234567890',
+            'method': 'code',
+        })
+        self.assertEqual(pair.status_code, 200)
+        self.assertTrue(pair.get_json()['ok'])
+        missing = client.post('/wa/sessions', data={
+            'csrf_token': token, 'label': 'Modal No Phone', 'method': 'code',
+        })
+        self.assertEqual(missing.status_code, 400)
+        self.assertIn('Nomor WhatsApp', missing.get_json()['error'])
+
 
 if __name__ == '__main__':
     unittest.main()

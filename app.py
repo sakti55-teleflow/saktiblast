@@ -455,38 +455,15 @@ def sender():
             flash('Sesi WhatsApp berhasil dihapus. Akun SKBLAST tetap aman.')
         return redirect(sender_url)
     owner=query('SELECT * FROM senders WHERE user_id=?',(uid,),True)
-    return page('''<section class="page-heading device-page-heading"><div><span class="eyebrow">SKBLAST · WHATSAPP</span><h2>Perangkat</h2><p class="section-lead">Tautkan nomor milikmu, scan QR, lalu kelola status koneksinya.</p></div><div class="device-count-card"><span>Perangkat terdaftar</span><strong>{{items|length}}</strong></div></section>
+    return page('''<section class="page-heading device-page-heading"><div><span class="eyebrow">SKBLAST · WHATSAPP</span><h2>Perangkat</h2><p class="section-lead">Tambah perangkat, pilih QR atau kode pairing, lalu pilih tarif dan jalankan blast.</p></div><div class="device-header-actions"><div class="device-count-card"><span>Perangkat terdaftar</span><strong>{{items|length}}</strong></div>{% if owner.consent %}<button type="button" class="wd-action" id="wa-add-device">Tautkan Perangkat</button>{% endif %}</div></section>
     <div class="device-flow-steps" aria-label="Alur perangkat"><span class="{{'is-complete' if owner.consent else 'is-current'}}"><b>1</b><span>Izin pengirim</span></span><i aria-hidden="true"></i><span class="{{'is-current' if owner.consent else ''}}"><b>2</b><span>Tautkan perangkat</span></span><i aria-hidden="true"></i><span><b>3</b><span>Siap digunakan</span></span></div>
-<section class="card device-tariff-card">
-  <h3>Pilih tarif</h3>
-  <form method="get" action="{{url_for('sender')}}" class="device-tariff-form">
-    <label>Tarif aktif
-      <select name="tariff_id" required>
-        <option value="">Pilih tarif terlebih dahulu</option>
-        {% for t in tariffs %}<option value="{{t.id}}" {% if selected_tariff and selected_tariff.id==t.id %}selected{% endif %}>{{t.name}} · Rp {{'{:,}'.format(t.fee).replace(',','.')}} / pesan</option>{% endfor %}
-      </select>
-    </label>
-    <button type="submit" {% if not tariffs %}disabled{% endif %}>Tampilkan perangkat</button>
-  </form>
-  {% if not tariffs %}<p class="muted">Belum ada tarif aktif dari Superadmin.</p>{% endif %}
-  {% if selected_tariff %}
-    <p class="device-rate-selected">Tarif dipilih: <strong>{{selected_tariff.name}} · Rp {{'{:,}'.format(selected_tariff.fee).replace(',','.')}}</strong> / pesan</p>
-    <a href="{{url_for('sender')}}">Ganti / kosongkan pilihan</a>
-  {% endif %}
-  {% if not selected_tariff and not manage_only %}<p class="muted">Tarif dipakai untuk pengiriman, bukan untuk menghubungkan WhatsApp.</p><a class="wd-action" href="{{url_for('member_tariff')}}">Atur tarif pesan →</a>{% endif %}
-</section>
+
 <div class="card device-owner-card"><p>Kelola perangkat WhatsApp yang terdaftar pada akun Anda.</p>
 <p>Izin admin: <strong>{{'AKTIF' if owner.consent else 'NONAKTIF'}}</strong></p>
 <form method="post"><input type="hidden" name="csrf_token" value="{{csrf_token()}}">
 <label>Nomor WhatsApp Utama<input name="phone" value="{{owner.phone or ''}}" required placeholder="+628123456789"></label>
 <button name="action" value="consent">{{'Perbarui nomor' if owner.consent else 'Aktifkan izin pengirim'}}</button></form>
-{% if owner.consent %}
-<div class="card" style="margin-top:16px"><h3>Tautkan perangkat</h3>
-<form method="post"><input type="hidden" name="csrf_token" value="{{csrf_token()}}">
-<label>Nama Sesi<input name="label" maxlength="60" placeholder="Contoh: WA Marketing 2" required></label>
-<label>Nomor (opsional untuk Scan QR)<input name="phone" placeholder="+628xxxxxxxxxx"></label>
-<button name="action" value="add">+ Tambah Sesi</button></form></div>
-{% endif %}
+
 
 <h3 style="margin-top:20px">Daftar perangkat</h3>
 <p class="muted">{{items|length}} perangkat terdaftar</p>
@@ -529,8 +506,80 @@ def sender():
 <button class="danger-button" type="submit">🗑 Hapus WhatsApp</button></form>
 </div>
 {% endfor %}
-{% if not items %}<div class="empty-state device-empty"><span class="empty-state-icon">▤</span><strong>Belum ada perangkat</strong><p class="muted">{% if owner.consent %}Tambah perangkat, lalu scan QR dari WhatsApp untuk menghubungkannya.{% else %}Aktifkan izin pengirim di atas untuk mulai menambahkan perangkat.{% endif %}</p></div>{% endif %}
+{% if not items %}<div class="empty-state device-empty"><span class="empty-state-icon">▤</span><strong>Belum ada perangkat</strong><p class="muted">{% if owner.consent %}Klik Tautkan Perangkat, pilih QR atau kode pairing, lalu sambungkan.{% else %}Aktifkan izin pengirim di atas untuk mulai menambahkan perangkat.{% endif %}</p></div>{% endif %}
 </div>
+
+<section class="card device-tariff-card">
+  <h3>Pilih tarif</h3>
+  <form method="get" action="{{url_for('sender')}}" class="device-tariff-form">
+    <label>Tarif aktif
+      <select name="tariff_id" required>
+        <option value="">Pilih tarif terlebih dahulu</option>
+        {% for t in tariffs %}<option value="{{t.id}}" {% if selected_tariff and selected_tariff.id==t.id %}selected{% endif %}>{{t.name}} · Rp {{'{:,}'.format(t.fee).replace(',','.')}} / pesan</option>{% endfor %}
+      </select>
+    </label>
+    <button type="submit" {% if not tariffs %}disabled{% endif %}>Tampilkan perangkat</button>
+  </form>
+  {% if not tariffs %}<p class="muted">Belum ada tarif aktif dari Superadmin.</p>{% endif %}
+  {% if selected_tariff %}
+    <p class="device-rate-selected">Tarif dipilih: <strong>{{selected_tariff.name}} · Rp {{'{:,}'.format(selected_tariff.fee).replace(',','.')}}</strong> / pesan</p>
+    <a href="{{url_for('sender')}}">Ganti / kosongkan pilihan</a>
+  {% endif %}
+  {% if not selected_tariff and not manage_only %}<p class="muted">Tarif dipakai untuk pengiriman, bukan untuk menghubungkan WhatsApp.</p><a class="wd-action" href="{{url_for('member_tariff')}}">Atur tarif pesan →</a>{% endif %}
+</section>
+
+<div id="wa-modal" class="wa-modal" hidden>
+  <div class="wa-modal-card" role="dialog" aria-modal="true" aria-labelledby="wa-modal-title">
+    <div class="wa-modal-head">
+      <div><span class="eyebrow">SKBLAST · WHATSAPP</span><h3 id="wa-modal-title">Tautkan Perangkat</h3></div>
+      <button type="button" class="wa-modal-close" id="wa-modal-close" aria-label="Tutup">×</button>
+    </div>
+    <ol class="wa-modal-steps">
+      <li id="wa-step-1"><span>1</span>Buat perangkat</li>
+      <li id="wa-step-2"><span>2</span>Siapkan koneksi</li>
+      <li id="wa-step-3"><span>3</span>Terhubung</li>
+    </ol>
+    <div id="wa-modal-step-method">
+      <h4>Pilih Metode Tautan</h4>
+      <div class="wa-link-methods" role="group" aria-label="Metode tautan">
+        <label class="wa-method-option"><input type="radio" name="wa-modal-method" value="qr" checked><span><strong>Scan QR</strong><small>Gunakan kamera WhatsApp</small></span></label>
+        <label class="wa-method-option"><input type="radio" name="wa-modal-method" value="code"><span><strong>Kode Pairing</strong><small>Gunakan nomor HP</small></span></label>
+      </div>
+      <p class="wa-method-note">Pilih cara menghubungkan. Scan QR memakai kamera WhatsApp; Kode Pairing memakai nomor HP yang aktif di WhatsApp/WhatsApp Business. Setelah tertaut, perangkat belum mengirim apa pun; blast baru berjalan setelah menekan Jalankan Blast. Nama/foto profil bisa diganti dan dikembalikan saat diputus. Berhenti kapan saja dengan Stop Blast.</p>
+      <form id="wa-modal-create-form">
+        <input type="hidden" name="csrf_token" value="{{csrf_token()}}">
+        <input type="hidden" name="method" id="wa-modal-method" value="qr">
+        <label>Nama Perangkat<input name="label" maxlength="60" placeholder="Contoh: WA Marketing" required></label>
+        <label>Nomor WhatsApp<input name="phone" placeholder="+628xxxxxxxxxx"><small>Wajib untuk Kode Pairing, opsional untuk Scan QR</small></label>
+        <button type="submit">Buat perangkat</button>
+      </form>
+      <p id="wa-modal-error" class="wa-modal-error" hidden></p>
+    </div>
+    <div id="wa-modal-step-connect" hidden>
+      <h4 id="wa-modal-connect-title">Siapkan koneksi</h4>
+      <p id="wa-modal-method-note" class="wa-method-note"></p>
+      <div id="wa-modal-qr-block">
+        <div id="wa-modal-qr"></div>
+        <p id="wa-modal-hint" class="muted" aria-live="polite">Menyiapkan koneksi...</p>
+        <button type="button" id="wa-modal-connect-btn">Hubungkan / Scan QR</button>
+      </div>
+      <form id="wa-modal-pair-form" hidden>
+        <input type="hidden" name="csrf_token" value="{{csrf_token()}}">
+        <label>Nomor WhatsApp<input name="phone" id="wa-modal-pair-phone" required placeholder="+628xxxxxxxxxx"></label>
+        <button type="submit">Minta Kode Pairing</button>
+      </form>
+      <div id="wa-modal-pair-code" class="wa-pair-code-box" hidden></div>
+      <p id="wa-modal-pair-hint" class="muted">Masukkan kode pairing di WhatsApp → Perangkat tertaut → Lanjutkan, lalu tunggu status terhubung.</p>
+      <button type="button" class="wd-action" id="wa-modal-close2">Tutup</button>
+    </div>
+    <div id="wa-modal-step-ready" hidden>
+      <h4>Perangkat terhubung</h4>
+      <p class="muted">Perangkat siap dipakai. Lanjut pilih tarif di bawah, lalu jalankan blast.</p>
+      <button type="button" class="wd-action" id="wa-modal-done">Selesai</button>
+    </div>
+  </div>
+</div>
+
 <script>
 // One active QR poller at a time, with no overlapping requests.
 let activeWA=null;
@@ -704,6 +753,186 @@ async function pollPair(id){
 document.querySelectorAll('.wa-pair-form').forEach(form=>{
   form.addEventListener('submit',event=>{event.preventDefault();requestPairCode(Number(form.dataset.sessionId),form);});
 });
+(function(){
+  const modal=document.getElementById('wa-modal');
+  if(!modal) return;
+  const $=(id)=>document.getElementById(id);
+  let modalId=null, modalMethod='qr', modalTimer=null, modalPairStarted=false;
+
+  function setStep(n){
+    ['1','2','3'].forEach((k,i)=>{
+      const el=$('wa-step-'+k); if(!el) return;
+      el.classList.toggle('is-active', n===i+1);
+      el.classList.toggle('is-done', n>i+1);
+    });
+  }
+  function showStep(n){
+    $('wa-modal-step-method').hidden = n!==1;
+    $('wa-modal-step-connect').hidden = n!==2;
+    $('wa-modal-step-ready').hidden = n!==3;
+    setStep(n);
+  }
+  function resetModal(){
+    modalId=null; modalMethod='qr'; modalPairStarted=false;
+    clearTimeout(modalTimer); modalTimer=null;
+    $('wa-modal-error').hidden=true;
+    $('wa-modal-error').textContent='';
+    $('wa-modal-qr').replaceChildren();
+    $('wa-modal-pair-code').hidden=true;
+    $('wa-modal-pair-code').replaceChildren();
+    $('wa-modal-qr-block').hidden=false;
+    $('wa-modal-pair-form').hidden=true;
+    $('wa-modal-connect-btn').hidden=false;
+    $('wa-modal-step-method').hidden=false;
+    $('wa-modal-step-connect').hidden=true;
+    $('wa-modal-step-ready').hidden=true;
+    const qr=document.querySelector('input[name="wa-modal-method"][value="qr"]');
+    if(qr) qr.checked=true;
+    $('wa-modal-method').value='qr'; modalMethod='qr';
+    const createForm=$('wa-modal-create-form'); if(createForm) createForm.reset();
+    showStep(1);
+  }
+  function openModal(){ modal.hidden=false; document.body.style.overflow='hidden'; resetModal(); }
+  function closeModal(){ modal.hidden=true; document.body.style.overflow=''; clearTimeout(modalTimer); modalTimer=null; modalId=null; modalPairStarted=false; }
+  const addBtn=$('wa-add-device'); if(addBtn) addBtn.addEventListener('click',openModal);
+  $('wa-modal-close').addEventListener('click',closeModal);
+  $('wa-modal-close2').addEventListener('click',closeModal);
+  $('wa-modal-done').addEventListener('click',()=>{closeModal();location.reload();});
+  modal.addEventListener('click',e=>{if(e.target===modal)closeModal();});
+  document.addEventListener('keydown',e=>{if(e.key==='Escape'&&!modal.hidden)closeModal();});
+  document.querySelectorAll('input[name="wa-modal-method"]').forEach(r=>r.addEventListener('change',()=>{
+    modalMethod=r.value; $('wa-modal-method').value=r.value;
+    const phone=$('wa-modal-create-form').querySelector('input[name=phone]');
+    if(phone){ phone.required=(r.value==='code'); phone.placeholder='+628xxxxxxxxxx'; }
+  }));
+  $('wa-modal-create-form').addEventListener('submit', async e=>{
+    e.preventDefault();
+    const form=e.target;
+    const fd=new FormData(form);
+    fd.set('method', modalMethod);
+    if(modalMethod==='code' && !String(fd.get('phone')||'').trim()){
+      const err=$('wa-modal-error'); err.textContent='Isi nomor WhatsApp untuk Kode Pairing.'; err.hidden=false; return;
+    }
+    const btn=form.querySelector('button[type=submit]');
+    if(btn){btn.disabled=true;btn.textContent='Membuat perangkat...'}
+    $('wa-modal-error').hidden=true;
+    try{
+      const r=await fetch('/wa/sessions',{method:'POST',body:fd,credentials:'same-origin',headers:{'Accept':'application/json'}});
+      const d=await r.json().catch(()=>({}));
+      if(!r.ok || !d.ok){
+        const err=$('wa-modal-error'); err.textContent=d.error||'Gagal membuat perangkat.'; err.hidden=false; return;
+      }
+      modalId=d.id;
+      $('wa-modal-step-method').hidden=true;
+      $('wa-modal-step-ready').hidden=true;
+      $('wa-modal-step-connect').hidden=false;
+      showStep(2);
+      if(modalMethod==='code'){
+        $('wa-modal-qr-block').hidden=true;
+        $('wa-modal-pair-form').hidden=false;
+        $('wa-modal-pair-phone').value=fd.get('phone')||'';
+        $('wa-modal-connect-title').textContent='Siapkan koneksi';
+        $('wa-modal-method-note').textContent='Kode Pairing memakai nomor HP yang aktif di WhatsApp/WhatsApp Business. Masukkan kode di ponsel, lalu tunggu status terhubung.';
+      } else {
+        $('wa-modal-pair-form').hidden=true;
+        $('wa-modal-qr-block').hidden=false;
+        $('wa-modal-connect-title').textContent='Siapkan koneksi';
+        $('wa-modal-method-note').textContent='Scan QR memakai kamera WhatsApp. Buka WhatsApp → Perangkat tertaut → Layar baru/Scan QR, lalu arahkan kamera ke layar ini.';
+        setTimeout(()=>modalStartQr(true),300);
+      }
+    }catch(err){
+      const errEl=$('wa-modal-error'); errEl.textContent='Gateway tidak tersedia. Coba lagi.'; errEl.hidden=false;
+    }finally{
+      if(btn){btn.disabled=false;btn.textContent='Buat perangkat'}
+    }
+  });
+  async function modalStartQr(start){
+    if(!modalId) return;
+    const hint=$('wa-modal-hint');
+    const box=$('wa-modal-qr');
+    if(start){ if(hint)hint.textContent='Menghubungkan ke Gateway...'; if(box)box.textContent='Meminta QR WhatsApp...'; }
+    try{
+      const r=await fetch('/sender/live/'+modalId+(start?'?start=1':''),{cache:'no-store',credentials:'same-origin',headers:{'Accept':'application/json'}});
+      const d=await r.json().catch(()=>({}));
+      if(d.status==='ready'){
+        if(box)box.replaceChildren();
+        $('wa-modal-step-connect').hidden=true;
+        $('wa-modal-step-ready').hidden=false;
+        showStep(3);
+        return;
+      }
+      if(d.qr){
+        if(box){
+          box.replaceChildren();
+          const img=document.createElement('img');img.src=d.qr;img.alt='QR WhatsApp';img.style.maxWidth='240px';
+          box.appendChild(img);
+        }
+        if(hint)hint.textContent='QR siap dipindai. Arahkan kamera WhatsApp ke layar ini.';
+      } else if(hint){
+        hint.textContent=d.status==='initializing'?'Menyiapkan koneksi...':(d.error||'Menunggu gateway...');
+      }
+      modalTimer=setTimeout(()=>modalStartQr(false),3000);
+    }catch(e){
+      if(hint)hint.textContent='Gateway sementara tidak tersedia. Coba lagi.';
+      modalTimer=setTimeout(()=>modalStartQr(false),5000);
+    }
+  }
+  $('wa-modal-connect-btn').addEventListener('click',()=>modalStartQr(true));
+  $('wa-modal-pair-form').addEventListener('submit', async e=>{
+    e.preventDefault();
+    if(!modalId) return;
+    const form=e.target;
+    const fd=new FormData(form);
+    const btn=form.querySelector('button[type=submit]');
+    if(btn){btn.disabled=true;btn.textContent='Meminta kode...'}
+    try{
+      const r=await fetch('/wa/pair/'+modalId,{method:'POST',body:fd,credentials:'same-origin',headers:{'Accept':'application/json'}});
+      const d=await r.json().catch(()=>({}));
+      if(!r.ok || !d.code){
+        const hint=$('wa-modal-pair-hint'); hint.textContent=d.error||'Gagal meminta kode pairing.'; return;
+      }
+      const box=$('wa-modal-pair-code');
+      box.hidden=false;
+      const label=document.createElement('div');label.className='wa-pair-code-label';label.textContent='Kode pairing';
+      const big=document.createElement('div');big.className='wa-pair-code';big.textContent=d.code;
+      const p=document.createElement('p');p.className='muted';p.textContent='Masukkan kode ini di WhatsApp → Perangkat tertaut → Lanjutkan. Kode berlaku sekitar '+(d.timeout_seconds||60)+' detik.';
+      box.replaceChildren(label,big,p);
+      modalPairStarted=true;
+      modalPollPair();
+    }catch(err){
+      const hint=$('wa-modal-pair-hint'); hint.textContent='Gateway tidak tersedia. Coba lagi.';
+    }finally{
+      if(btn){btn.disabled=false;btn.textContent='Minta Kode Pairing'}
+    }
+  });
+  async function modalPollPair(){
+    if(!modalId||!modalPairStarted) return;
+    try{
+      const r=await fetch('/sender/live/'+modalId,{cache:'no-store',credentials:'same-origin',headers:{'Accept':'application/json'}});
+      const d=await r.json().catch(()=>({}));
+      if(d.status==='ready'){
+        $('wa-modal-step-connect').hidden=true;
+        $('wa-modal-step-ready').hidden=false;
+        showStep(3);
+        modalPairStarted=false;
+        return;
+      }
+      if(d.status==='initializing'||d.status==='scan_required'||d.status==='connecting'){
+        $('wa-modal-pair-hint').textContent='Menunggu kode di WhatsApp... buka WhatsApp → Perangkat tertaut → Lanjutkan, masukkan kode.';
+        modalTimer=setTimeout(modalPollPair,4000); return;
+      }
+      if(d.status==='error'||d.status==='auth_failed'||d.status==='unavailable'||d.status==='gateway_unconfigured'){
+        $('wa-modal-pair-hint').textContent='Koneksi gagal. Coba minta kode lagi; jangan hapus perangkat.';
+        modalPairStarted=false; return;
+      }
+      $('wa-modal-pair-hint').textContent='Menunggu status...';
+      modalTimer=setTimeout(modalPollPair,4000);
+    }catch(e){
+      $('wa-modal-pair-hint').textContent='Gateway belum merespons. Coba lagi.';
+      modalPairStarted=false;
+    }
+  }
+})();
 document.addEventListener('visibilitychange',()=>{
   if(document.hidden){clearTimeout(waTimer);waTimer=null}
   else if(activeWA!==null&&!waBusy){clearTimeout(waTimer);waTimer=setTimeout(()=>pollWA(activeWA,false),10000)}
@@ -816,6 +1045,38 @@ def wa_pair_code(sid):
     if result.get('status')=='pair_code_ready':
         return jsonify({'status':'pair_code_ready','code':result.get('code'),'timeout_seconds':result.get('timeout_seconds',60)})
     return jsonify({'status':result.get('status','pair_failed'),'error':result.get('error') or 'Gateway menolak kode pairing.'}),502
+
+@app.route('/wa/sessions', methods=['POST'])
+@login_required
+def wa_create_session():
+    if session.get('role')!='worker': abort(403)
+    uid=int(session['uid'])
+    verify_csrf()
+    data=request.form
+    label=(data.get('label') or '').strip()[:60]
+    phone=(data.get('phone') or '').strip()
+    method=(data.get('method') or 'qr')
+    owner=query('SELECT consent FROM senders WHERE user_id=?',(uid,),True)
+    if not owner or not owner['consent']:
+        return jsonify({'ok':False,'error':'Aktifkan izin pengirim dahulu.'}),403
+    if not label:
+        return jsonify({'ok':False,'error':'Nama perangkat wajib.'}),400
+    if method not in ('qr','code'):
+        return jsonify({'ok':False,'error':'Metode tidak valid.'}),400
+    if method=='code' and not re.fullmatch(r'\+?[0-9]{8,16}',phone):
+        return jsonify({'ok':False,'error':'Nomor WhatsApp tidak valid untuk pairing.'}),400
+    if phone and not re.fullmatch(r'\+?[0-9]{8,16}',phone):
+        return jsonify({'ok':False,'error':'Nomor WhatsApp tidak valid.'}),400
+    for _ in range(12):
+        sid=secrets.randbelow(1_000_000_000)+1_000_000_000
+        if not query('SELECT id FROM wa_sessions WHERE id=?',(sid,),True) and not query('SELECT id FROM users WHERE id=?',(sid,),True):
+            break
+    else:
+        return jsonify({'ok':False,'error':'Terjadi kesalahan, coba lagi.'}),503
+    query('INSERT INTO wa_sessions (id,user_id,label,phone,created_at) VALUES (?,?,?,?,?)',(sid,uid,label,phone or None,now()))
+    try: audit('wa_session_add',str(sid))
+    except Exception: app.logger.exception('Could not write session add audit log')
+    return jsonify({'ok':True,'id':sid})
 
 # Acknowledgement receipts may arrive before the send HTTP response.
 # Store them durably, then reconcile against a recorded delivery.
