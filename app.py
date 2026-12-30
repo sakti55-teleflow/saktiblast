@@ -28,6 +28,42 @@ def connect():
 
 def sql(q):return q.replace('?', '%s') if DB_URL else q
 
+def contact_fingerprint_key(c, *, required=False):
+    """Verify the persistent secret once per import or retirement transaction."""
+    key=os.environ.get('CONTACT_RETIREMENT_HASH_KEY') or os.environ.get('SECRET_KEY')
+    if not key:
+        if required or c.execute('SELECT 1 FROM retired_contact_fingerprints LIMIT 1').fetchone():
+            raise ValueError('Kunci arsip kontak belum dikonfigurasi; data kontak tidak diubah.')
+        return None
+    key=key.encode('utf-8')
+    check=hmac.new(key,b'skblast/contact-fingerprint/key-check/v1','sha256').hexdigest()
+    c.execute(sql('INSERT INTO settings (key,value) VALUES (?,?) ON CONFLICT(key) DO NOTHING'),
+              ('contact_fingerprint_key_check',check))
+    saved=c.execute(sql('SELECT value FROM settings WHERE key=?'),('contact_fingerprint_key_check',)).fetchone()
+    if not saved or not hmac.compare_digest(saved['value'],check):
+        raise ValueError('Kunci arsip kontak berubah; impor dan penghapusan ditahan agar data aman.')
+    return key
+
+def contact_fingerprint(phone,key):
+    digits=phone.lstrip('+')
+    return hmac.new(key,('skblast/contact-fingerprint/v1:'+digits).encode('ascii'),'sha256').hexdigest()
+
+def previously_retired(c, phone, key):
+    return bool(key and c.execute(sql('SELECT 1 FROM retired_contact_fingerprints WHERE fingerprint=?'),
+                                  (contact_fingerprint(phone,key),)).fetchone())
+
+def import_contact_if_new(c, phone, name, source, tariff_id=None, *, fingerprint_key=None):
+    """Skip duplicates across tariffs, including opt-out and retired records."""
+    if previously_retired(c,phone,fingerprint_key):
+        return False
+    digits=phone.lstrip('+')
+    existing=c.execute(sql('SELECT id FROM contacts WHERE phone IN (?,?) LIMIT 1'),(digits,'+'+digits)).fetchone()
+    if existing:
+        return False
+    inserted=c.execute(sql('INSERT INTO contacts (name,phone,opted_in,source,tariff_id) VALUES (?,?,1,?,?) ON CONFLICT(phone) DO NOTHING'),
+                       (name or phone,phone,source,tariff_id))
+    return inserted.rowcount == 1
+
 def query(q,args=(),one=False):
     with connect() as c:
         cur=c.execute(sql(q),args)
@@ -44,6 +80,7 @@ def init():
     'CREATE TABLE IF NOT EXISTS senders (id INTEGER PRIMARY KEY, user_id INTEGER UNIQUE NOT NULL, display_name TEXT NOT NULL, phone TEXT, consent INTEGER NOT NULL DEFAULT 0, consent_at TEXT, revoked_at TEXT, connection_status TEXT NOT NULL DEFAULT \'not_connected\', deleted_at TEXT)',
     'CREATE TABLE IF NOT EXISTS wa_sessions (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, label TEXT NOT NULL, phone TEXT, created_at TEXT NOT NULL)',
     'CREATE TABLE IF NOT EXISTS contacts (id INTEGER PRIMARY KEY, name TEXT NOT NULL, phone TEXT UNIQUE NOT NULL, opted_in INTEGER NOT NULL DEFAULT 0, source TEXT, opted_out INTEGER NOT NULL DEFAULT 0, tariff_id INTEGER)',
+    'CREATE TABLE IF NOT EXISTS retired_contact_fingerprints (fingerprint TEXT PRIMARY KEY, retired_at TEXT NOT NULL)',
     'CREATE TABLE IF NOT EXISTS tariffs (id INTEGER PRIMARY KEY, name TEXT NOT NULL, fee INTEGER NOT NULL, active INTEGER NOT NULL DEFAULT 1)',
     'CREATE TABLE IF NOT EXISTS campaigns (id INTEGER PRIMARY KEY, title TEXT NOT NULL, message TEXT NOT NULL, created_by INTEGER NOT NULL, created_at TEXT NOT NULL, status TEXT NOT NULL DEFAULT \'draft\')',
     'CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)',
@@ -67,6 +104,9 @@ def init():
     if DB_URL:stmts=[x.replace('INTEGER PRIMARY KEY','SERIAL PRIMARY KEY') for x in stmts]
     with connect() as c:
         for stmt in stmts:c.execute(stmt)
+        # One persistent rollout timestamp: never retroactively erase pre-rollout contacts.
+        c.execute(sql('INSERT INTO settings (key,value) VALUES (?,?) ON CONFLICT(key) DO NOTHING'),
+                  ('contact_retirement_start_at',now()))
         # Migrate existing installations without deleting users or other data.
         if DB_URL:
             c.execute('ALTER TABLE users ADD COLUMN IF NOT EXISTS referral_code TEXT')
@@ -123,7 +163,7 @@ def admin_only(fn):
 BASE='''<!doctype html>
 <html lang="{{ ui_lang }}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="theme-color" content="#0a0a0a"><meta name="description" content="SKBLAST — Smart Sender Management">
-<link rel="icon" type="image/svg+xml" href="{{ url_for('static',filename='waflux-icon.svg') }}">
+<link rel="icon" type="image/png" href="{{ url_for('static',filename='skblast-shield-hd.png') }}">
 <link rel="stylesheet" href="{{ url_for('static',filename='style.css') }}">
 <title>SKBLAST | Smart Sender Management</title>
 <style id="sk-sidebar-style">
@@ -1081,6 +1121,52 @@ def wa_create_session():
 
 # Acknowledgement receipts may arrive before the send HTTP response.
 # Store them durably, then reconcile against a recorded delivery.
+def retire_confirmed_auto_contact(provider_id):
+    """Retire raw data only after a confirmed NEW device-delivery receipt."""
+    with connect() as c:
+        if DB_URL:
+            c.execute('SELECT pg_advisory_xact_lock(719301)')
+        else:
+            c.execute('BEGIN IMMEDIATE')
+        cutoff=c.execute(sql('SELECT value FROM settings WHERE key=?'),('contact_retirement_start_at',)).fetchone()
+        if not cutoff:
+            return False
+        row=c.execute(sql("""SELECT d.contact_id,d.created_at,c.phone
+            FROM deliveries d JOIN contacts c ON c.id=d.contact_id
+            JOIN message_acks a ON a.provider_id=d.provider_id
+            WHERE d.provider_id=? AND a.ack>=2 AND d.status='server_ack'
+            AND EXISTS (SELECT 1 FROM auto_blast_recipients r WHERE r.provider_id=d.provider_id
+                        AND r.contact_id=d.contact_id AND r.status='submitted')
+            LIMIT 1"""),(provider_id,)).fetchone()
+        if not row:
+            return False
+        try:
+            created=datetime.fromisoformat(row['created_at'])
+            started=datetime.fromisoformat(cutoff['value'])
+            if created.tzinfo is None or started.tzinfo is None or created<=started:
+                return False
+        except (TypeError,ValueError):
+            return False
+        if not re.fullmatch(r'\+?[0-9]{8,16}',row['phone']):
+            return False
+        # A separate in-flight reservation is not silently disrupted.
+        outstanding=c.execute(sql("""SELECT COUNT(*) AS n FROM auto_blast_recipients r
+            WHERE r.contact_id=? AND COALESCE(r.provider_id,'')<>?
+              AND r.status NOT IN ('submitted','failed','cancelled','skipped')"""),
+            (row['contact_id'],provider_id)).fetchone()['n']
+        if outstanding:
+            return False
+        fingerprint=contact_fingerprint(row['phone'],contact_fingerprint_key(c,required=True))
+        c.execute(sql('INSERT INTO retired_contact_fingerprints (fingerprint,retired_at) VALUES (?,?) ON CONFLICT(fingerprint) DO NOTHING'),
+                  (fingerprint,now()))
+        deleted=c.execute(sql('DELETE FROM contacts WHERE id=? AND phone=?'),(row['contact_id'],row['phone']))
+        if deleted.rowcount!=1:
+            raise ValueError('Kontak berubah ketika diproses; penghapusan ditahan.')
+        c.execute(sql('INSERT INTO audit_logs (actor,action,details,created_at) VALUES (?,?,?,?)'),
+                  (None,'contact_retired',f"contact_id={row['contact_id']}",now()))
+        c.commit()
+        return True
+
 def reconcile_ack(provider_id):
     if not provider_id or len(provider_id)>255:
         return False
@@ -1095,7 +1181,13 @@ def reconcile_ack(provider_id):
             c.execute(sql('INSERT INTO worker_earnings (user_id,amount,note,created_at) VALUES (?,?,?,?)'),(sender_id,amount,'ACK_SERVER pesan '+provider_id[:100],now()))
         c.execute(sql("UPDATE deliveries SET status='server_ack' WHERE provider_id=? AND status='submitted'"),(provider_id,))
         c.commit()
-        return cur.rowcount==1
+        credited_now=cur.rowcount==1
+    # A retirement error must never roll back earnings or the delivery receipt.
+    try:
+        retire_confirmed_auto_contact(provider_id)
+    except Exception:
+        app.logger.exception('Contact retirement held; receipt and earning retained')
+    return credited_now
 
 @app.route('/gateway/ack',methods=['POST'])
 def gateway_ack():
@@ -1187,8 +1279,13 @@ def database_pusat():
                     if not {'name','phone','opted_in','source'}.issubset(set(reader.fieldnames)):
                         raise ValueError('Kolom wajib: name, phone, opted_in, source.')
                 added=duplicate=invalid=0
-                # One transaction so partial imports cannot leak on malformed input.
+                # Serialize imports with allocation and archive operations.
                 with connect() as c:
+                    if DB_URL:
+                        c.execute('SELECT pg_advisory_xact_lock(719301)')
+                    else:
+                        c.execute('BEGIN IMMEDIATE')
+                    fingerprint_key=contact_fingerprint_key(c)
                     for i,row in enumerate(reader):
                         if i>=10000:raise ValueError('Maksimal 10.000 baris per impor.')
                         phone=(row.get('phone') or '').strip()
@@ -1196,10 +1293,10 @@ def database_pusat():
                         source=(row.get('source') or '').strip()[:250]
                         if not re.fullmatch(r'\+?[0-9]{8,16}',phone) or not source or (row.get('opted_in') or '').strip().lower() not in ('yes','true','1'):
                             invalid+=1;continue
-                        exists=c.execute(sql('SELECT id FROM contacts WHERE phone=?'),(phone,)).fetchone()
-                        if exists:duplicate+=1;continue
-                        c.execute(sql('INSERT INTO contacts (name,phone,opted_in,source,tariff_id) VALUES (?,?,1,?,NULL)'),(name or phone,phone,source))
-                        added+=1
+                        if import_contact_if_new(c,phone,name,source,fingerprint_key=fingerprint_key):
+                            added+=1
+                        else:
+                            duplicate+=1
                     c.commit()
                 audit('central_import',f'{added}:{duplicate}:{invalid}')
                 flash(f'Upload selesai: {added} baru, {duplicate} duplikat, {invalid} tidak valid.')
@@ -1313,10 +1410,27 @@ def tariff():
                 phone=request.form.get('phone','').strip();name=request.form.get('name','').strip()[:100]
                 source=request.form.get('source','').strip()[:250]
                 if not re.fullmatch(r'\+?[0-9]{8,16}',phone) or not source or request.form.get('opted_in')!='yes':raise ValueError('Nomor valid dan bukti persetujuan kontak wajib diisi.')
-                existing=query('SELECT id,opted_out FROM contacts WHERE phone=?',(phone,),True)
-                if existing and existing['opted_out']:raise ValueError('Kontak sudah opt-out, tidak boleh ditambahkan kembali tanpa persetujuan baru yang diverifikasi.')
-                if existing:query('UPDATE contacts SET tariff_id=? WHERE id=?',(tid,existing['id']))
-                else:query('INSERT INTO contacts (name,phone,opted_in,source,tariff_id) VALUES (?,?,1,?,?)',(name or phone,phone,source,tid))
+                with connect() as c:
+                    if DB_URL:
+                        c.execute('SELECT pg_advisory_xact_lock(719301)')
+                    else:
+                        c.execute('BEGIN IMMEDIATE')
+                    if not c.execute(sql('SELECT id FROM tariffs WHERE id=? AND active=1'),(tid,)).fetchone():
+                        raise ValueError('Tarif tidak tersedia.')
+                    fingerprint_key=contact_fingerprint_key(c)
+                    if previously_retired(c,phone,fingerprint_key):
+                        raise ValueError('Kontak sudah tercatat sebagai terkirim dan tidak dimasukkan kembali.')
+                    digits=phone.lstrip('+')
+                    matches=c.execute(sql('SELECT id,opted_out FROM contacts WHERE phone IN (?,?)'),(digits,'+'+digits)).fetchall()
+                    if any(item['opted_out'] for item in matches):
+                        raise ValueError('Kontak sudah opt-out, tidak boleh ditambahkan kembali tanpa persetujuan baru yang diverifikasi.')
+                    if len(matches)>1:
+                        raise ValueError('Nomor duplikat sudah ada dalam database.')
+                    if matches:
+                        c.execute(sql('UPDATE contacts SET tariff_id=? WHERE id=?'),(tid,matches[0]['id']))
+                    else:
+                        import_contact_if_new(c,phone,name,source,tid,fingerprint_key=fingerprint_key)
+                    c.commit()
                 audit('tariff_contact_added',str(tid));flash('Kontak berhasil disimpan ke tarif.')
             elif action=='import_contacts':
                 tid=int(request.form.get('tariff_id','0'))
@@ -1338,16 +1452,26 @@ def tariff():
                 if not required.issubset(set(reader.fieldnames)):
                     raise ValueError('Kolom wajib: name, phone, opted_in, source. Pisahkan dengan TAB, koma, atau titik koma.')
                 added=0;duplicate=0;invalid=0;total=0
-                for row in reader:
-                    if not any(v for v in row.values()):continue
-                    total+=1
-                    if total>10000:raise ValueError('Maksimal 10.000 baris per impor.')
-                    phone=(row.get('phone') or '').strip();name=(row.get('name') or '').strip()[:100];source=(row.get('source') or '').strip()[:250]
-                    if not re.fullmatch(r'\+?[0-9]{8,16}',phone) or not source or (row.get('opted_in') or '').strip().lower() not in ('yes','true','1'):
-                        invalid+=1;continue
-                    existing=query('SELECT id FROM contacts WHERE phone=?',(phone,),True)
-                    if existing:duplicate+=1;continue
-                    query('INSERT INTO contacts (name,phone,opted_in,source,tariff_id) VALUES (?,?,1,?,?)',(name or phone,phone,source,tid));added+=1
+                with connect() as c:
+                    if DB_URL:
+                        c.execute('SELECT pg_advisory_xact_lock(719301)')
+                    else:
+                        c.execute('BEGIN IMMEDIATE')
+                    if not c.execute(sql('SELECT id FROM tariffs WHERE id=? AND active=1'),(tid,)).fetchone():
+                        raise ValueError('Tarif tidak tersedia.')
+                    fingerprint_key=contact_fingerprint_key(c)
+                    for row in reader:
+                        if not any(v for v in row.values()):continue
+                        total+=1
+                        if total>10000:raise ValueError('Maksimal 10.000 baris per impor.')
+                        phone=(row.get('phone') or '').strip();name=(row.get('name') or '').strip()[:100];source=(row.get('source') or '').strip()[:250]
+                        if not re.fullmatch(r'\+?[0-9]{8,16}',phone) or not source or (row.get('opted_in') or '').strip().lower() not in ('yes','true','1'):
+                            invalid+=1;continue
+                        if import_contact_if_new(c,phone,name,source,tid,fingerprint_key=fingerprint_key):
+                            added+=1
+                        else:
+                            duplicate+=1
+                    c.commit()
                 audit('tariff_csv_import',f'{tid}:{added}:{duplicate}:{invalid}')
                 flash(f'Import selesai: {added} ditambahkan, {duplicate} duplikat, {invalid} tidak valid (total {total} baris).')
             elif action=='optout':
@@ -1413,7 +1537,7 @@ def deliveries_view():
         except Exception as exc:flash('Gagal mengirim: '+str(exc))
     contacts=query('SELECT c.id,c.name,c.phone,t.name AS tariff_name,t.fee FROM contacts c JOIN tariffs t ON t.id=c.tariff_id WHERE c.opted_in=1 AND c.opted_out=0 ORDER BY c.id DESC LIMIT 200')
     senders=query('SELECT s.user_id,u.username FROM senders s JOIN users u ON u.id=s.user_id WHERE s.consent=1 ORDER BY s.user_id')
-    items=query('SELECT d.*,c.name AS contact_name,u.username AS sender_name FROM deliveries d JOIN contacts c ON c.id=d.contact_id JOIN users u ON u.id=d.sender_id ORDER BY d.id DESC LIMIT 100')
+    items=query("SELECT d.*,COALESCE(c.name,'Kontak dihapus') AS contact_name,u.username AS sender_name FROM deliveries d LEFT JOIN contacts c ON c.id=d.contact_id JOIN users u ON u.id=d.sender_id ORDER BY d.id DESC LIMIT 100")
     return page('''<h2>Pengiriman Manual</h2><div class="card"><p>Pengiriman satu kontak per tindakan admin. Hanya untuk kontak yang telah opt-in. Status submitted bukan bukti pesan diterima.</p><form method="post"><label>Kontak<select name="contact_id" required>{% for c in contacts %}<option value="{{c.id}}">{{c.name}} ({{c.phone}}) — {{c.tariff_name}} Rp{{c.fee}}</option>{% endfor %}</select></label><label>Sender berizin<select name="sender_id" required>{% for s in senders %}<option value="{{s.user_id}}">{{s.username}}</option>{% endfor %}</select></label><label>Pesan<textarea name="message" rows="5" maxlength="2000" required></textarea></label><button>Kirim Satu Pesan</button></form></div><div class="card"><h3>Riwayat</h3><table><tr><th>Waktu</th><th>Kontak</th><th>Sender</th><th>Status</th><th>Tarif referensi</th></tr>{% for x in items %}<tr><td>{{x.created_at}}</td><td>{{x.contact_name}}</td><td>{{x.sender_name}}</td><td>{{x.status}}</td><td>Rp {{x.fee}}</td></tr>{% endfor %}</table><p>Penghasilan pekerja dihitung otomatis setelah ACK_SERVER terkonfirmasi.</p></div>''',contacts=contacts,senders=senders,items=items)
 
 
@@ -2091,7 +2215,7 @@ def auto_blast_status(run_id):
     run=query("SELECT * FROM auto_blast_runs WHERE id=? AND user_id=?",(run_id,uid),True)
     if not run:abort(404)
     recipients=query("""SELECT r.id,r.status,r.attempts,r.provider_id,r.error,r.created_at,c.name,c.phone
-        FROM auto_blast_recipients r JOIN contacts c ON c.id=r.contact_id WHERE r.run_id=? ORDER BY r.id""",(run_id,))
+        FROM auto_blast_recipients r LEFT JOIN contacts c ON c.id=r.contact_id WHERE r.run_id=? ORDER BY r.id""",(run_id,))
     worker=query('SELECT last_seen FROM auto_blast_worker WHERE id=1', (), True)
     worker_ok=False
     if worker and worker['last_seen']:
