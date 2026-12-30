@@ -103,6 +103,10 @@ def init():
     'CREATE TABLE IF NOT EXISTS password_reset_logs (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, admin_id INTEGER NOT NULL, created_at TEXT NOT NULL)']
     if DB_URL:stmts=[x.replace('INTEGER PRIMARY KEY','SERIAL PRIMARY KEY') for x in stmts]
     with connect() as c:
+        # Gunicorn and the background process can initialize concurrently.
+        # Serialize schema setup to avoid PostgreSQL catalog unique-key races.
+        if DB_URL:
+            c.execute('SELECT pg_advisory_xact_lock(719302)')
         for stmt in stmts:c.execute(stmt)
         # One persistent rollout timestamp: never retroactively erase pre-rollout contacts.
         c.execute(sql('INSERT INTO settings (key,value) VALUES (?,?) ON CONFLICT(key) DO NOTHING'),
