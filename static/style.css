@@ -487,3 +487,27 @@ a.brand::before, a.worker-brand::before, .login-emblem::before {
 /* Remaining template-only gold progress/readout accents. */
 [style*="color:#f1ce7d"] { color: #ff8792 !important; }
 [style*="accent-color:#e5ae43"] { accent-color: #d52b42 !important; }
+
+/* The welcome emblem uses the shield from the current red/white logo, not the old crown icon. */
+.welcome-orb {
+  position: relative;
+  overflow: hidden;
+}
+.welcome-orb > img {
+  visibility: hidden;
+}
+.welcome-orb::before {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 78%;
+  height: 78%;
+  transform: translate(-50%, -50%);
+  background-image: url("/static/skblast-login.png");
+  background-repeat: no-repeat;
+  background-size: 175% auto;
+  background-position: center 20%;
+  filter: url("/static/skblast-logo-alpha.svg#knockout");
+  pointer-events: none;
+}
