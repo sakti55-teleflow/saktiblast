@@ -879,7 +879,7 @@ document.querySelectorAll('.wa-pair-form').forEach(form=>{
         $('wa-modal-qr-block').hidden=false;
         $('wa-modal-connect-title').textContent='Siapkan koneksi';
         $('wa-modal-method-note').textContent='Scan QR memakai kamera WhatsApp. Buka WhatsApp → Perangkat tertaut → Layar baru/Scan QR, lalu arahkan kamera ke layar ini.';
-        setTimeout(()=>modalStartQr(true),300);
+        modalStartQr(true);
       }
     }catch(err){
       const errEl=$('wa-modal-error'); errEl.textContent='Gateway tidak tersedia. Coba lagi.'; errEl.hidden=false;
@@ -887,11 +887,12 @@ document.querySelectorAll('.wa-pair-form').forEach(form=>{
       if(btn){btn.disabled=false;btn.textContent='Buat perangkat'}
     }
   });
+  let qrStartedAt=0;
   async function modalStartQr(start){
     if(!modalId) return;
     const hint=$('wa-modal-hint');
     const box=$('wa-modal-qr');
-    if(start){ if(hint)hint.textContent='Menghubungkan ke Gateway...'; if(box)box.textContent='Meminta QR WhatsApp...'; }
+    if(start){ qrStartedAt=Date.now(); if(hint)hint.textContent='Menghubungkan ke WhatsApp...'; if(box)box.textContent='Meminta QR WhatsApp...'; }
     try{
       const r=await fetch('/sender/live/'+modalId+(start?'?start=1':''),{cache:'no-store',credentials:'same-origin',headers:{'Accept':'application/json'}});
       const d=await r.json().catch(()=>({}));
@@ -910,9 +911,10 @@ document.querySelectorAll('.wa-pair-form').forEach(form=>{
         }
         if(hint)hint.textContent='QR siap dipindai. Arahkan kamera WhatsApp ke layar ini.';
       } else if(hint){
-        hint.textContent=d.status==='initializing'?'Menyiapkan koneksi...':(d.error||'Menunggu gateway...');
+        const s=Math.round((Date.now()-qrStartedAt)/1000);
+        hint.textContent=d.status==='initializing'?'Menyiapkan koneksi... ('+s+'s)':(d.error||'Menunggu gateway... ('+s+'s)');
       }
-      modalTimer=setTimeout(()=>modalStartQr(false),3000);
+      modalTimer=setTimeout(()=>modalStartQr(false),2000);
     }catch(e){
       if(hint)hint.textContent='Gateway sementara tidak tersedia. Coba lagi.';
       modalTimer=setTimeout(()=>modalStartQr(false),5000);
@@ -1686,8 +1688,64 @@ def telegram_api(method,payload):
 def tg_send(chat_id,text):
     return telegram_api('sendMessage',{'chat_id':chat_id,'text':text[:4000]})
 
+def tg_send_keyboard(chat_id,text,buttons):
+    return telegram_api('sendMessage',{'chat_id':chat_id,'text':text[:4000],'reply_markup':{'inline_keyboard':buttons}})
+
+def tg_answer_callback(callback_query_id,text=None):
+    payload={'callback_query_id':callback_query_id}
+    if text:payload['text']=text[:200]
+    return telegram_api('answerCallbackQuery',payload)
+
+def tg_edit_message(chat_id,message_id,text,buttons=None):
+    payload={'chat_id':chat_id,'message_id':message_id,'text':text[:4000]}
+    if buttons is not None:payload['reply_markup']={'inline_keyboard':buttons}
+    return telegram_api('editMessageText',payload)
+
+RENDER_SAKTLAST_SERVICE_ID=os.environ.get('RENDER_SAKTLAST_SERVICE_ID','srv-dcm5cbs9v7es73aqfahg').strip()
+TELEGRAM_ADMIN_CHAT_IDS={x.strip() for x in os.environ.get('TELEGRAM_ADMIN_CHAT_IDS','').split(',') if x.strip()}
+
+def render_trigger_deploy(service_id):
+    key=os.environ.get('RENDER_API_KEY','').strip()
+    if not key:raise RuntimeError('RENDER_API_KEY belum diatur di environment Render')
+    req=urllib.request.Request('https://api.render.com/v1/services/'+service_id+'/deploys',data=b'{}',headers={'Authorization':'Bearer '+key,'Content-Type':'application/json'},method='POST')
+    with urllib.request.urlopen(req,timeout=20) as response:
+        return json.load(response)
+
+def telegram_callback(cq):
+    chat=(cq.get('message') or {}).get('chat') or {}
+    chat_id=str(chat.get('id',''))
+    if not chat_id:return jsonify(ok=True)
+    if TELEGRAM_ADMIN_CHAT_IDS and chat_id not in TELEGRAM_ADMIN_CHAT_IDS:
+        try:tg_answer_callback(cq.get('id'),'Kamu tidak berhak memakai tombol ini.')
+        except Exception:pass
+        return jsonify(ok=True)
+    action=(cq.get('data') or '')[:64]
+    try:tg_answer_callback(cq.get('id'))
+    except Exception:pass
+    if action=='deploy_saktiblast':
+        try:
+            result=render_trigger_deploy(RENDER_SAKTLAST_SERVICE_ID)
+            deploy=result.get('deploy') or result
+            text='🚀 Deploy saktiblast dipicu\nID: '+str(deploy.get('id','?'))+'\nStatus: '+str(deploy.get('status','queued'))
+        except Exception as exc:
+            text='❌ Deploy tidak bisa dipicu: '+str(exc)[:300]
+        try:tg_send(chat_id,text)
+        except Exception:app.logger.exception('Telegram deploy notify failed')
+    elif action=='help':
+        text='Tombol yang tersedia:\n• 🚀 Update saktiblast — picu deploy layanan terbaru\n• ❓ Bantuan — info ini'
+        try:tg_send(chat_id,text)
+        except Exception:pass
+    return jsonify(ok=True)
+
 def tg_log(chat_id,direction,text,update_id=None):
     query('INSERT INTO telegram_messages (chat_id,direction,text,created_at,update_id) VALUES (?,?,?,?,?)',(str(chat_id),direction,text[:4000],now(),str(update_id) if update_id is not None else None))
+
+@app.errorhandler(500)
+def internal_error(exc):
+    app.logger.error('Unhandled 500 on %s %s', request.method, request.path, exc_info=exc)
+    if request.path.startswith(('/wa/', '/api/')):
+        return jsonify({'ok': False, 'error': 'Internal error, coba lagi.'}), 500
+    return page('<div class="card"><h2>Terjadi kesalahan</h2><p>Coba lagi beberapa saat.</p></div>'), 500
 
 @app.route('/telegram/webhook',methods=['POST'])
 def telegram_webhook():
@@ -1695,6 +1753,8 @@ def telegram_webhook():
     if not secret or not hmac.compare_digest(request.headers.get('X-Telegram-Bot-Api-Secret-Token',''),secret):abort(403)
     data=request.get_json(silent=True)
     if not isinstance(data,dict):abort(400)
+    if data.get('callback_query'):
+        return telegram_callback(data['callback_query'])
     msg=data.get('message') or {}
     chat=msg.get('chat') or {}
     if chat.get('type')!='private' or not isinstance(msg.get('text'),str):return jsonify(ok=True)
@@ -1723,7 +1783,12 @@ def telegram_webhook():
             if r['trigger_text'] and r['trigger_text'].strip().lower() in text.lower():response=r['message'];break
         if not response and 'lupa password' in text.lower():response=setting_value('bot_forgot','🔐 LUPA PASSWORD — SKBLAST\nKirim username SKBLAST Anda. Admin akan membantu verifikasi akun. Jangan kirim password atau OTP.')
     if response:
-        try:tg_send(chat_id,response);tg_log(chat_id,'out',response)
+        try:
+            if text.startswith('/start'):
+                tg_send_keyboard(chat_id,response,[[{'text':'🚀 Update saktiblast','callback_data':'deploy_saktiblast'},{'text':'❓ Bantuan','callback_data':'help'}]])
+            else:
+                tg_send(chat_id,response)
+            tg_log(chat_id,'out',response)
         except Exception:app.logger.exception('Telegram auto reply failed')
     return jsonify(ok=True)
 
