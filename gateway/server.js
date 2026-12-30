@@ -15,7 +15,25 @@ const SECRET = process.env.WA_GATEWAY_SECRET || '';
 const DASHBOARD_URL = (process.env.DASHBOARD_URL || '').replace(/\/$/, '');
 const DATA = process.env.WA_SESSION_DIR || '/tmp/wa_sessions';
 const REMOTE_BACKUP_INTERVAL = Math.max(60000, Number(process.env.WA_REMOTE_BACKUP_INTERVAL_MS || 300000));
-const remoteStore = new SupabaseRemoteStore();
+const remoteStore = new SupabaseRemoteStore({ dataPath: DATA });
+
+// A failed backup must not crash an already linked browser or discard the
+// last encrypted remote backup. RemoteAuth still emits its success event
+// only when its save actually succeeds.
+class SafeBackupRemoteAuth extends RemoteAuth {
+  async storeRemoteSession(options) {
+    if (this.backupInFlight) return this.backupInFlight;
+    const task = super.storeRemoteSession(options).catch(err => {
+      console.error('[RemoteAuth] backup failed; keeping previous archive:', err.code || err.message);
+    });
+    this.backupInFlight = task;
+    try {
+      return await task;
+    } finally {
+      if (this.backupInFlight === task) this.backupInFlight = null;
+    }
+  }
+}
 
 const clients = new Map();
 const pendingAcks = new Map();
@@ -146,7 +164,7 @@ function getClient(id) {
   }
 
   const client = new Client({
-    authStrategy: new RemoteAuth({
+    authStrategy: new SafeBackupRemoteAuth({
       clientId: 'worker_' + id,
       dataPath: DATA,
       store: remoteStore,

@@ -4,11 +4,9 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { createClient } = require('@supabase/supabase-js');
-const extractZip = require('extract-zip');
 
 const BUCKET = process.env.SUPABASE_SESSION_BUCKET || 'waflux-sessions';
 const PREFIX = (process.env.SUPABASE_SESSION_PREFIX || 'remote-auth').replace(/^\/+|\/+$/g, '');
-const ZIP_DIR = process.env.WA_REMOTE_ZIP_DIR || process.cwd();
 
 function required(name) {
   const value = process.env[name];
@@ -34,7 +32,9 @@ function safeSession(session) {
 }
 
 class SupabaseRemoteStore {
-  constructor() {
+  constructor({ dataPath } = {}) {
+    // RemoteAuth 1.34.8 creates archives under its configured dataPath.
+    this.zipDir = path.resolve(dataPath || process.env.WA_SESSION_DIR || '/tmp/wa_sessions');
     this.supabase = createClient(required('SUPABASE_URL'), required('SUPABASE_SERVICE_ROLE_KEY'), {
       auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false }
     });
@@ -48,7 +48,7 @@ class SupabaseRemoteStore {
   }
 
   zipPath(session) {
-    return path.join(ZIP_DIR, `${safeSession(session)}.zip`);
+    return path.join(this.zipDir, `${safeSession(session)}.zip`);
   }
 
   async sessionExists({ session }) {
@@ -85,6 +85,9 @@ class SupabaseRemoteStore {
   async save({ session }) {
     const localPath = this.zipPath(session);
     const plain = await fs.promises.readFile(localPath);
+    if (plain.length < 22 || plain.readUInt32LE(0) !== 0x04034b50) {
+      throw new Error('RemoteAuth backup is not a non-empty ZIP; existing remote archive retained');
+    }
     const encrypted = this.encrypt(plain);
     const { error } = await this.supabase.storage.from(this.bucket).upload(
       this.objectPath(session), encrypted,
@@ -98,11 +101,20 @@ class SupabaseRemoteStore {
     if (error) throw new Error(`Supabase session restore failed: ${error.message}`);
     const encrypted = Buffer.from(await data.arrayBuffer());
     const plain = this.decrypt(encrypted);
-    const tempZip = this.zipPath(session);
-    await fs.promises.mkdir(path.dirname(tempZip), { recursive: true });
-    await fs.promises.writeFile(tempZip, plain, { mode: 0o600 });
+    // RemoteAuth expects store.extract to create the ZIP FILE it passed in.
+    // The library owns unpacking and removing that file after a successful restore.
+    const expected = this.zipPath(session);
+    if (!targetPath || path.resolve(targetPath) !== expected) {
+      throw new Error('Invalid RemoteAuth restore target');
+    }
+    if (plain.length < 22 || plain.readUInt32LE(0) !== 0x04034b50) {
+      throw new Error('RemoteAuth restore archive is not a non-empty ZIP');
+    }
+    await fs.promises.mkdir(path.dirname(expected), { recursive: true, mode: 0o700 });
+    const tempZip = expected + '.restore-' + crypto.randomBytes(8).toString('hex');
     try {
-      await extractZip(tempZip, { dir: targetPath });
+      await fs.promises.writeFile(tempZip, plain, { mode: 0o600, flag: 'wx' });
+      await fs.promises.rename(tempZip, expected);
     } finally {
       await fs.promises.rm(tempZip, { force: true });
     }
