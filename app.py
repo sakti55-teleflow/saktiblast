@@ -2172,7 +2172,7 @@ AUTO_BLAST_PANEL = '''<style>
 #auto-blast-settings .muted{font-size:13px;line-height:1.5;}
 #auto-blast-settings .auto-blast-notes summary{cursor:pointer;font-weight:700;}
 #auto-blast-settings .auto-blast-notes ul{margin:12px 0 0;padding-left:20px;}
-@media(max-width:620px){#auto-blast-settings>.card{padding:14px;}#auto-blast-form{grid-template-columns:minmax(0,1fr);gap:12px;}#auto-blast-form button{justify-self:stretch;width:100%;}}
+@media(max-width:620px){ #auto-blast-settings>.card{padding:14px;}#auto-blast-form{grid-template-columns:minmax(0,1fr);gap:12px;}#auto-blast-form button{justify-self:stretch;width:100%;}}
 </style>
 <section id="auto-blast-settings"><h2>Blast Otomatis</h2>
     <p class="section-lead">Alur: 1 tautkan perangkat → 2 pilih tarif → 3 isi jumlah kontak → 4 Start. Kirim tetap lewat gateway yang ada; worker otomatis mengatur jeda dan berhenti di target.</p>
