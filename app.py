@@ -389,7 +389,7 @@ def dashboard():
         uid=int(session['uid'])
         earned,reserved=wallet_totals(uid)
         balance=max(0,earned-reserved)
-        sender_count=len(worker_sessions(uid))
+        sender_count=len(registered_worker_sessions(uid))
         active_sender=query('SELECT consent FROM senders WHERE user_id=?',(uid,),True)
         delivered=query("SELECT COUNT(*) AS n FROM deliveries WHERE sender_id=? AND status='server_ack'",(uid,),True)['n']
         recent=query('SELECT status,created_at,fee FROM deliveries WHERE sender_id=? ORDER BY id DESC LIMIT 5',(uid,))
@@ -410,6 +410,21 @@ def worker_sessions(uid):
     if original and not original.get('deleted_at') and (original.get('phone') or original.get('consent')):
         return [{'id':uid,'label':'WhatsApp Utama','phone':original['phone'] or '', 'legacy':True}] + [dict(x,legacy=False) for x in rows]
     return [dict(x,legacy=False) for x in rows]
+
+# Display only: account-level permission alone is not a registered device.
+def registered_worker_sessions(uid):
+    items=worker_sessions(uid)
+    visible=[]
+    for item in items:
+        if not item.get('legacy') or item.get('phone'):
+            visible.append(item)
+            continue
+        # Retain a genuinely connected legacy device even if its number is blank.
+        # A plain status request does not start a connection or a QR scan.
+        live=gateway('GET',f"/session/{item['id']}",allow_error=True,timeout=2)
+        if isinstance(live,dict) and live.get('status') in ('ready','authenticated'):
+            visible.append(item)
+    return visible
 
 def owned_wa_session(uid,sid):
     if sid==uid and query('SELECT id FROM senders WHERE user_id=?',(uid,),True):return True
@@ -976,7 +991,7 @@ document.querySelectorAll('.wa-delete-form').forEach(form=>{
 });
 </script>
 <form method="post" style="margin-top:12px"><input type="hidden" name="csrf_token" value="{{csrf_token()}}"><button name="action" value="revoke">Cabut Izin Semua Sesi</button></form>
-'''+AUTO_BLAST_PANEL,owner=owner,items=worker_sessions(uid),tariffs=tariffs,selected_tariff=selected_tariff,manage_only=manage_only,sender_url=sender_url,blast_sessions=blast_sessions,blast_tariffs=blast_tariffs,blast_selected_session=blast_selected_session)
+'''+AUTO_BLAST_PANEL,owner=owner,items=registered_worker_sessions(uid),tariffs=tariffs,selected_tariff=selected_tariff,manage_only=manage_only,sender_url=sender_url,blast_sessions=blast_sessions,blast_tariffs=blast_tariffs,blast_selected_session=blast_selected_session)
 
 @app.route('/contacts')
 @admin_only
@@ -1016,14 +1031,14 @@ def audit_view():
 
 GATEWAY=os.environ.get('WA_GATEWAY_URL','http://127.0.0.1:3001').rstrip('/')
 GATEWAY_SECRET=os.environ.get('WA_GATEWAY_SECRET','')
-def gateway(method,path,payload=None,allow_error=False):
+def gateway(method,path,payload=None,allow_error=False,timeout=15):
     if not GATEWAY_SECRET:
         if allow_error:return {'status':'gateway_unconfigured'}
         raise RuntimeError('WA_GATEWAY_SECRET belum diatur')
     data=json.dumps(payload).encode() if payload is not None else None
     req=urllib.request.Request(GATEWAY+path,data=data,method=method,headers={'X-Gateway-Key':GATEWAY_SECRET,'Content-Type':'application/json'})
     try:
-        with urllib.request.urlopen(req,timeout=15) as resp:return json.loads(resp.read())
+        with urllib.request.urlopen(req,timeout=timeout) as resp:return json.loads(resp.read())
     except urllib.error.HTTPError as exc:
         if allow_error:
             if exc.code==429:return {'status':'rate_limited','error':'Gateway membatasi permintaan; coba lagi nanti.'}
