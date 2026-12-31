@@ -1742,18 +1742,47 @@ def forgot_password():
         return page('<div class="card"><h2>Lupa Password</h2><p>Bot bantuan belum diaktifkan. Hubungi Customer Service.</p></div>')
     return redirect('https://t.me/'+bot+'?start=forgot_password')
 
-@app.route('/afiliasi')
+@app.route('/afiliasi',methods=['GET','POST'])
 @login_required
 def member_referral():
     if session.get('role')!='worker':abort(403)
     label=UI_EN['Afiliasi'] if session.get('ui_lang')=='en' else UI_ID['Afiliasi']
+    if request.method=='POST':
+        verify_csrf()
+        uid=int(session['uid'])
+        suffix=request.form.get('referral_suffix','').strip().upper()
+        if suffix and not re.fullmatch(r'[A-Z0-9]{3,16}',suffix):
+            flash('Kode harus terdiri dari 3–16 huruf atau angka.');return redirect(url_for('member_referral'))
+        with connect() as c:
+            # Serialize new self-service codes without migrating or overwriting legacy codes.
+            if DB_URL:c.execute('SELECT pg_advisory_xact_lock(719303)')
+            else:c.execute('BEGIN IMMEDIATE')
+            current=c.execute(sql("SELECT own_referral_code FROM users WHERE id=? AND role='worker'"),(uid,)).fetchone()
+            if not current:abort(403)
+            if current['own_referral_code']:
+                flash('Kode referral akun ini sudah aktif.');return redirect(url_for('member_referral'))
+            for _ in range(12):
+                new_code='SKBLAST'+(suffix or secrets.token_hex(4).upper())
+                exists=c.execute(sql('SELECT id FROM users WHERE UPPER(own_referral_code)=? LIMIT 1'),(new_code,)).fetchone()
+                if not exists:break
+                if suffix:
+                    flash('Kode referral sudah digunakan. Pilih kode lain.');return redirect(url_for('member_referral'))
+            else:
+                flash('Kode belum tersedia. Coba lagi.');return redirect(url_for('member_referral'))
+            result=c.execute(sql("UPDATE users SET own_referral_code=? WHERE id=? AND role='worker' AND COALESCE(own_referral_code,'')=''"),(new_code,uid))
+            if result.rowcount!=1:
+                flash('Kode referral akun ini sudah aktif.');return redirect(url_for('member_referral'))
+            c.commit()
+        try:audit('referral_code_created','self-service')
+        except Exception:app.logger.exception('Could not write referral code audit log')
+        flash('Kode referral berhasil dibuat.');return redirect(url_for('member_referral'))
     user=query('SELECT own_referral_code FROM users WHERE id=?',(session['uid'],),True)
     code=(user or {}).get('own_referral_code')
     if not code:
-        return page('''<section class="page-heading"><span class="eyebrow">SKBLAST · PARTNER</span><h2>{{label}}</h2><p class="section-lead">Kelola tautan referral dan lihat pendaftar yang bergabung.</p></section><div class="card empty-state"><h3>Program afiliasi belum aktif</h3><p class="muted">Akun ini belum memiliki kode referral. Hubungi admin jika kamu seharusnya menjadi partner.</p></div>''',label=label)
+        return page('''<section class="page-heading"><span class="eyebrow">SKBLAST · PARTNER</span><h2>{{label}}</h2><p class="section-lead">Buat kode referral dan undang pengguna untuk bergabung.</p></section><div class="card affiliate-link-card"><h3>Buat kode referral</h3><form method="post" action="{{url_for('member_referral')}}"><input type="hidden" name="csrf_token" value="{{csrf_token()}}"><label for="referral-suffix">Kode referral</label><div style="display:flex;align-items:center;gap:10px;margin:7px 0 12px"><strong style="flex:none;color:var(--text,#fff)">SKBLAST</strong><input id="referral-suffix" name="referral_suffix" maxlength="16" pattern="[A-Za-z0-9]{3,16}" placeholder="ASEP01" autocomplete="off" autocapitalize="characters" style="flex:1;min-width:0;margin:0" aria-describedby="referral-help"></div><p class="muted" id="referral-help">Gunakan 3–16 huruf atau angka, atau kosongkan untuk kode otomatis. Kode yang dibuat berlaku tetap.</p><button type="submit">Buat kode referral</button></form></div>''',label=label)
     referred=query('SELECT COUNT(*) AS n FROM users WHERE referred_by_user_id=?',(session['uid'],),True)['n']
     link=PUBLIC_BASE_URL+url_for('register',ref=code)
-    return page('''<section class="page-heading"><span class="eyebrow">SKBLAST · PARTNER</span><h2>{{label}}</h2><p class="section-lead">Bagikan tautan referral dan pantau pendaftar yang bergabung.</p></section><div class="affiliate-overview"><div class="card metric-card"><span class="muted">Pengguna terdaftar</span><strong>{{referred}}</strong></div><div class="card affiliate-link-card"><h3>Link referral</h3><p class="muted">Gunakan tautan ini untuk mengundang pengguna.</p><div class="copy-row"><input id="referral-link" value="{{link}}" readonly aria-label="Link referral"><button type="button" id="copy-referral">Salin link</button></div><p class="muted">Kode: <strong>{{code}}</strong></p><span id="copy-status" role="status" aria-live="polite"></span></div></div><script>document.getElementById('copy-referral').addEventListener('click',async()=>{const input=document.getElementById('referral-link');try{await navigator.clipboard.writeText(input.value);document.getElementById('copy-status').textContent='Link berhasil disalin.'}catch(e){input.select();document.execCommand('copy');document.getElementById('copy-status').textContent='Link disalin.'}});</script>''',referred=referred,link=link,code=code,label=label)
+    return page('''<section class="page-heading"><span class="eyebrow">SKBLAST · PARTNER</span><h2>{{label}}</h2><p class="section-lead">Bagikan tautan referral dan pantau pendaftar yang bergabung.</p></section><div class="affiliate-overview"><div class="card metric-card"><span class="muted">Pengguna terdaftar</span><strong>{{referred}}</strong></div><div class="card affiliate-link-card"><h3>Link referral</h3><p class="muted">Gunakan tautan ini untuk mengundang pengguna.</p><div class="copy-row"><input id="referral-link" value="{{link}}" readonly aria-label="Link referral"><button type="button" id="copy-referral">Salin link</button></div><label for="referral-code">Kode referral</label><div class="copy-row"><input id="referral-code" value="{{code}}" readonly aria-label="Kode referral"><button type="button" id="copy-referral-code">Salin kode</button></div><span id="copy-status" role="status" aria-live="polite"></span></div></div><script>function bindReferralCopy(button,field,label){document.getElementById(button).addEventListener('click',async()=>{const input=document.getElementById(field),status=document.getElementById('copy-status');try{await navigator.clipboard.writeText(input.value);status.textContent=label+' berhasil disalin.'}catch(e){input.select();status.textContent=document.execCommand('copy')?label+' disalin.':'Salin secara manual.'}})}bindReferralCopy('copy-referral','referral-link','Link');bindReferralCopy('copy-referral-code','referral-code','Kode');</script>''',referred=referred,link=link,code=code,label=label)
 
 @app.route('/change-password',methods=['GET','POST'])
 @login_required
