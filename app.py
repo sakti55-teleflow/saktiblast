@@ -2214,7 +2214,7 @@ def blast_simulator():
         except Exception:app.logger.exception('Reviewed send ACK reconciliation failed')
         try:audit('message_submitted',f'contact={contact["id"]},sender={sid}')
         except Exception:app.logger.exception('Reviewed send audit failed')
-        flash('Satu pesan diajukan ke WhatsApp. Saldo hanya dikreditkan setelah ACK_SERVER terkonfirmasi.')
+        flash('Satu pesan diajukan ke WhatsApp. Penghasilan dicatat setelah pengiriman terkonfirmasi.')
         return back()
     token=secrets.token_urlsafe(32)
     session['reviewed_send']=review_key(token)
@@ -2269,7 +2269,7 @@ AUTO_BLAST_PANEL = '''<style>
 @media(max-width:620px){ #auto-blast-settings>.card{padding:14px;}#auto-blast-form{grid-template-columns:minmax(0,1fr);gap:12px;}#auto-blast-form button{justify-self:stretch;width:100%;}}
 </style>
 <section id="auto-blast-settings"><h2>Blast Otomatis</h2>
-    <p class="section-lead">Alur: 1 tautkan perangkat → 2 pilih tarif → 3 isi jumlah kontak → 4 Start. Kirim tetap lewat gateway yang ada; worker otomatis mengatur jeda dan berhenti di target.</p>
+    <p class="section-lead">Tautkan perangkat, pilih tarif, atur jumlah kontak dan jeda, lalu tekan Start Blast.</p>
     <div class="card"><h3>Atur blast</h3>
       <form method="post" action="{{url_for('auto_blast')}}" id="auto-blast-form"><input type="hidden" name="csrf_token" value="{{csrf_token()}}">
         <label>Langkah 1 — Perangkat<select name="session_id" required>{% for s in blast_sessions %}<option value="{{s.id}}" {% if blast_selected_session==s.id %}selected{% endif %}>{{s.label or 'Sesi '+str(s.id)}} · •••{{s.phone[-4:] if s.phone else ''}}</option>{% else %}<option value="">Belum ada perangkat terhubung</option>{% endfor %}</select></label>
@@ -2278,11 +2278,11 @@ AUTO_BLAST_PANEL = '''<style>
         <label>Jeda antar pesan (detik)<input type="number" name="send_delay" min="60" max="3600" value="60" required></label>
         <button {% if not blast_sessions or not blast_tariffs %}disabled{% endif %}>Start Blast</button>
       </form>
-      <p class="muted">Default: 50 kontak, jeda 60 detik, semua kontak yang memenuhi syarat (opt-in, belum opt-out, ada sumber izin), lanjut ke kontak berikutnya jika ada yang gagal. Target dihitung dari pesan yang diterima gateway (submitted), bukan ACK_SERVER.</p>
+      <p class="muted">Hanya kontak yang sudah memberikan persetujuan dan belum berhenti berlangganan yang diproses. Target dihitung dari pesan yang diajukan; penghasilan dicatat setelah pengiriman terkonfirmasi.</p>
     </div>
     <details class="card auto-blast-notes"><summary>Catatan</summary>
-<p class="muted">Kalau status setelah Start masih menunggu/queued, worker auto blast belum berjalan. Pastikan salah satu: (a) Background Worker dengan start command <code>python worker_auto_blast.py</code>, atau (b) web service memakai <code>bash start-web.sh</code> yang menjalankan worker di dalamnya (satu instance saja).</p>
-<ul class="muted"><li>Kirim satu per satu lewat <code>/send</code> pada gateway yang sudah ada.</li><li>Jika gateway memberi hasil tidak pasti (timeout/5xx), run akan dijeda untuk mencegah kirim ganda; pesan yang jelas ditolak dilaporkan dan dilanjutkan.</li><li>PAUSE/LANJUT/STOP bisa dikendalikan di halaman run.</li><li>Saldo/penghasilan dihitung setelah ACK_SERVER, seperti pesan manual.</li></ul></details>
+<p class="muted">Jika status menunggu terlalu lama, hubungi admin. Jangan memulai ulang sebelum status pengiriman jelas.</p>
+<ul class="muted"><li>Jika hasil pengiriman belum pasti, proses akan dijeda untuk mencegah pengiriman ganda.</li><li>Gunakan PAUSE, LANJUT, atau STOP untuk mengendalikan proses.</li><li>Saldo dan penghasilan dicatat untuk pesan yang sudah terkonfirmasi.</li></ul></details>
 
 </section>
 <script>
@@ -2320,7 +2320,7 @@ def auto_blast():
         with connect() as c:
             cur=c.execute(sql("INSERT INTO auto_blast_runs (user_id,session_id,tariff_id,campaign_id,message,fee,target_count,delay_seconds,status,created_at) VALUES (?,?,?,?,?,?,?,?,'queued',?) RETURNING id"),(uid,sid,tid,active['campaign_id'],active['message'],int(active['fee']),target,delay,now()))
             row=cur.fetchone();run_id=row['id'] if row else cur.lastrowid;c.commit()
-        flash('Run dibuat. Pastikan worker auto blast aktif di Render agar kirim berjalan.')
+        flash('Pengiriman dibuat. Tunggu hingga proses dimulai.')
         return redirect(url_for('auto_blast_status',run_id=run_id))
     return redirect(url_for('sender', session_id=request.args.get('session_id',type=int), tariff_id=request.args.get('tariff_id',type=int), _anchor='auto-blast-settings'))
 
@@ -2343,7 +2343,7 @@ def auto_blast_status(run_id):
       <p><strong>{{run.status|upper}}</strong> · target {{run.target_count}} · terkirim {{run.sent_count}} · gagal {{run.failed_count}} · tidak pasti {{run.uncertain_count}}</p>
       <p>Jeda {{run.delay_seconds}} detik · Tarif Rp {{'{:,}'.format(run.fee).replace(',','.')}} · Dibuat {{run.created_at}}</p>
       {% if run.paused_reason %}<p class="warn">Alasan jeda: {{run.paused_reason}}{% if run.last_error %} — {{run.last_error}}{% endif %}</p>{% elif run.last_error %}<p class="muted">{{run.last_error}}</p>{% endif %}
-      <p>Worker: {% if worker_ok %}<span class="ok">AKTIF</span> (heartbeat terakhir {{worker.last_seen}}){% else %}<span class="warn">BELUM AKTIF / MENUNGGU</span> — pastikan background worker berjalan di Render{% endif %}</p>
+       <p>Sistem pengiriman: {% if worker_ok %}<span class="ok">AKTIF</span>{% else %}<span class="warn">MENUNGGU</span> — hubungi admin jika berlangsung terlalu lama{% endif %}</p>
       <progress value="{{run.sent_count}}" max="{{run.target_count}}" style="width:100%;height:10px;accent-color:#e5ae43"></progress>
       <form method="post" action="{{url_for('auto_blast_control',run_id=run.id)}}" style="margin-top:12px"><input type="hidden" name="csrf_token" value="{{csrf_token()}}">
         <button name="action" value="pause" {% if run.status not in ('queued','running') %}disabled{% endif %}>PAUSE</button>
