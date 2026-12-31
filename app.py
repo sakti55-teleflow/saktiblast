@@ -976,7 +976,6 @@ document.querySelectorAll('.wa-delete-form').forEach(form=>{
 });
 </script>
 <form method="post" style="margin-top:12px"><input type="hidden" name="csrf_token" value="{{csrf_token()}}"><button name="action" value="revoke">Cabut Izin Semua Sesi</button></form>
-</div>
 '''+AUTO_BLAST_PANEL,owner=owner,items=worker_sessions(uid),tariffs=tariffs,selected_tariff=selected_tariff,manage_only=manage_only,sender_url=sender_url,blast_sessions=blast_sessions,blast_tariffs=blast_tariffs,blast_selected_session=blast_selected_session)
 
 @app.route('/contacts')
@@ -2160,7 +2159,22 @@ def blast_simulator():
     <script>(()=>{const form=document.getElementById('review-send'),send=document.getElementById('blast-send'),panel=document.getElementById('send-cooldown'),clock=document.getElementById('send-cooldown-clock'),notice=document.getElementById('send-cooldown-status');if(!panel||!clock||!notice)return;const review=form?document.getElementById('recipient-review'):null,confirm=form?form.querySelector('[name=confirm_recipient]'):null;let remaining=Math.max(0,Number(panel.dataset.seconds)||0),submitting=false;const format=n=>String(Math.floor(n/60)).padStart(2,'0')+':'+String(n%60).padStart(2,'0');const picker=document.getElementById('import-review-panel');const draw=()=>{clock.textContent=format(remaining);if(picker)picker.hidden=remaining>0;if(form&&send&&review&&confirm)send.disabled=submitting||remaining>0||!review.open||!confirm.checked;};if(review&&confirm){review.addEventListener('toggle',()=>{if(!review.open)confirm.checked=false;draw()});confirm.addEventListener('change',draw);}draw();if(remaining>0){const end=Date.now()+remaining*1000;const tick=setInterval(()=>{remaining=Math.max(0,Math.ceil((end-Date.now())/1000));draw();if(!remaining){clearInterval(tick);if(!submitting)notice.textContent='Jeda selesai. SEND tetap memerlukan konfirmasi penerima.';}},250);}if(form&&send&&review&&confirm)form.addEventListener('submit',e=>{if(submitting||remaining>0||!review.open||!confirm.checked){e.preventDefault();return}submitting=true;send.disabled=true;send.textContent='Mengirim...';notice.textContent='Menunggu konfirmasi server. Jangan kirim ulang.';setTimeout(()=>{if(submitting){send.textContent='Status belum dikonfirmasi';notice.textContent='Respons server lebih lama dari biasanya. Jangan kirim ulang sebelum status terkonfirmasi.';}},15000);});})();</script>''',sid=sid,tid=tid,active=active,token=token,delay=delay,remaining=remaining,selection=selection,selection_origin=selection_origin,goal=goal,progress=progress,goal_complete=goal_complete,browse=browse,contact_options=contact_options,available=available,review_state=review_state)
 
 
-AUTO_BLAST_PANEL = '''<section id="auto-blast-settings" style="scroll-margin-top:90px"><h2>Blast Otomatis</h2>
+AUTO_BLAST_PANEL = '''<style>
+#auto-blast-settings{box-sizing:border-box;width:100%;max-width:100%;min-width:0;margin:24px 0 0;scroll-margin-top:90px;}
+#auto-blast-settings>h2{margin:0 0 6px;font-size:22px;line-height:1.3;}
+#auto-blast-settings>.section-lead{margin:0 0 14px;font-size:13px;line-height:1.5;}
+#auto-blast-settings>.card{box-sizing:border-box;margin:12px 0;padding:18px;min-width:0;}
+#auto-blast-settings .card h3{margin:0 0 14px;}
+#auto-blast-form{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 16px;align-items:start;}
+#auto-blast-form label{min-width:0;margin:0;}
+#auto-blast-form select,#auto-blast-form input[type=number]{box-sizing:border-box;width:100%;min-width:0;max-width:100%;margin:6px 0 0;padding:10px 12px;min-height:42px;}
+#auto-blast-form button{grid-column:1/-1;justify-self:start;margin:2px 0 0;padding:10px 18px;}
+#auto-blast-settings .muted{font-size:13px;line-height:1.5;}
+#auto-blast-settings .auto-blast-notes summary{cursor:pointer;font-weight:700;}
+#auto-blast-settings .auto-blast-notes ul{margin:12px 0 0;padding-left:20px;}
+@media(max-width:620px){#auto-blast-settings>.card{padding:14px;}#auto-blast-form{grid-template-columns:minmax(0,1fr);gap:12px;}#auto-blast-form button{justify-self:stretch;width:100%;}}
+</style>
+<section id="auto-blast-settings"><h2>Blast Otomatis</h2>
     <p class="section-lead">Alur: 1 tautkan perangkat → 2 pilih tarif → 3 isi jumlah kontak → 4 Start. Kirim tetap lewat gateway yang ada; worker otomatis mengatur jeda dan berhenti di target.</p>
     <div class="card"><h3>Atur blast</h3>
       <form method="post" action="{{url_for('auto_blast')}}" id="auto-blast-form"><input type="hidden" name="csrf_token" value="{{csrf_token()}}">
@@ -2171,9 +2185,10 @@ AUTO_BLAST_PANEL = '''<section id="auto-blast-settings" style="scroll-margin-top
         <button {% if not blast_sessions or not blast_tariffs %}disabled{% endif %}>Start Blast</button>
       </form>
       <p class="muted">Default: 50 kontak, jeda 60 detik, semua kontak yang memenuhi syarat (opt-in, belum opt-out, ada sumber izin), lanjut ke kontak berikutnya jika ada yang gagal. Target dihitung dari pesan yang diterima gateway (submitted), bukan ACK_SERVER.</p>
-      <p class="muted">Kalau status setelah Start masih menunggu/queued, worker auto blast belum berjalan. Pastikan salah satu: (a) Background Worker dengan start command <code>python worker_auto_blast.py</code>, atau (b) web service memakai <code>bash start-web.sh</code> yang menjalankan worker di dalamnya (satu instance saja).</p>
     </div>
-    <div class="card"><h3>Catatan</h3><ul class="muted"><li>Kirim satu per satu lewat <code>/send</code> pada gateway yang sudah ada.</li><li>Jika gateway memberi hasil tidak pasti (timeout/5xx), run akan dijeda untuk mencegah kirim ganda; pesan yang jelas ditolak dilaporkan dan dilanjutkan.</li><li>PAUSE/LANJUT/STOP bisa dikendalikan di halaman run.</li><li>Saldo/penghasilan dihitung setelah ACK_SERVER, seperti pesan manual.</li></ul></div>
+    <details class="card auto-blast-notes"><summary>Catatan</summary>
+<p class="muted">Kalau status setelah Start masih menunggu/queued, worker auto blast belum berjalan. Pastikan salah satu: (a) Background Worker dengan start command <code>python worker_auto_blast.py</code>, atau (b) web service memakai <code>bash start-web.sh</code> yang menjalankan worker di dalamnya (satu instance saja).</p>
+<ul class="muted"><li>Kirim satu per satu lewat <code>/send</code> pada gateway yang sudah ada.</li><li>Jika gateway memberi hasil tidak pasti (timeout/5xx), run akan dijeda untuk mencegah kirim ganda; pesan yang jelas ditolak dilaporkan dan dilanjutkan.</li><li>PAUSE/LANJUT/STOP bisa dikendalikan di halaman run.</li><li>Saldo/penghasilan dihitung setelah ACK_SERVER, seperti pesan manual.</li></ul></details>
 
 </section>
 <script>
