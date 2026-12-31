@@ -93,6 +93,8 @@ def init():
     'CREATE TABLE IF NOT EXISTS auto_blast_recipients (id INTEGER PRIMARY KEY, run_id INTEGER NOT NULL, contact_id INTEGER NOT NULL, status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, provider_id TEXT, error TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE(run_id, contact_id))',
     'CREATE TABLE IF NOT EXISTS auto_blast_worker (id INTEGER PRIMARY KEY CHECK(id=1), last_seen TEXT NOT NULL)',
     'CREATE TABLE IF NOT EXISTS audit_logs (id INTEGER PRIMARY KEY, actor INTEGER, action TEXT NOT NULL, details TEXT, created_at TEXT NOT NULL)',
+    'CREATE TABLE IF NOT EXISTS referral_commission_rates (id INTEGER PRIMARY KEY, amount INTEGER NOT NULL CHECK(amount>=0 AND amount<=1000000), effective_at TEXT NOT NULL, admin_id INTEGER NOT NULL)',
+    'CREATE TABLE IF NOT EXISTS referral_commissions (provider_id TEXT PRIMARY KEY, partner_id INTEGER NOT NULL, referred_user_id INTEGER NOT NULL, rate_id INTEGER NOT NULL, amount INTEGER NOT NULL CHECK(amount>0), credited_at TEXT NOT NULL)',
     'CREATE TABLE IF NOT EXISTS worker_earnings (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, amount INTEGER NOT NULL, note TEXT NOT NULL, created_at TEXT NOT NULL)',
     'CREATE TABLE IF NOT EXISTS withdrawals (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, payout_account_id INTEGER NOT NULL, amount INTEGER NOT NULL, status TEXT NOT NULL DEFAULT \'pending\', requested_at TEXT NOT NULL, processed_at TEXT, processed_by INTEGER, admin_note TEXT)'
     ,'CREATE TABLE IF NOT EXISTS message_acks (provider_id TEXT PRIMARY KEY, ack INTEGER NOT NULL, received_at TEXT NOT NULL)'
@@ -1172,6 +1174,33 @@ def retire_confirmed_auto_contact(provider_id):
         c.commit()
         return True
 
+# An independent referral earning is credited only after the existing ACK credit commits.
+def current_referral_rate():
+    row=query('SELECT amount,effective_at FROM referral_commission_rates ORDER BY effective_at DESC,id DESC LIMIT 1',one=True)
+    return int(row['amount']) if row else 0
+
+def credit_referral_commission(provider_id):
+    if not provider_id or len(provider_id)>255:return False
+    with connect() as c:
+        row=c.execute(sql("""SELECT cm.sender_id AS referred_user_id, p.id AS partner_id, d.created_at AS delivery_at
+            FROM credited_messages cm JOIN deliveries d ON d.provider_id=cm.provider_id AND d.sender_id=cm.sender_id
+            JOIN message_acks a ON a.provider_id=cm.provider_id AND a.ack>=1
+            JOIN users u ON u.id=cm.sender_id JOIN users p ON p.id=u.referred_by_user_id
+            WHERE cm.provider_id=? AND d.status='server_ack' AND u.role='worker' AND p.role='worker'
+              AND COALESCE(p.own_referral_code,'')<>'' AND p.id<>u.id
+            ORDER BY d.id LIMIT 1"""),(provider_id,)).fetchone()
+        if not row:return False
+        # Use the rate applicable to the original delivery; later changes never reprice it.
+        rate=c.execute(sql('SELECT id,amount FROM referral_commission_rates WHERE effective_at<=? ORDER BY effective_at DESC,id DESC LIMIT 1'),(row['delivery_at'],)).fetchone()
+        if not rate or int(rate['amount'])<=0:return False
+        amount=int(rate['amount']); credited_at=now()
+        inserted=c.execute(sql('INSERT INTO referral_commissions (provider_id,partner_id,referred_user_id,rate_id,amount,credited_at) VALUES (?,?,?,?,?,?) ON CONFLICT(provider_id) DO NOTHING'),(provider_id,row['partner_id'],row['referred_user_id'],rate['id'],amount,credited_at))
+        if inserted.rowcount!=1:return False
+        # Keep referral entries distinct while using the existing withdrawable balance.
+        c.execute(sql('INSERT INTO worker_earnings (user_id,amount,note,created_at) VALUES (?,?,?,?)'),(row['partner_id'],amount,'Komisi referral ACK_SERVER '+provider_id[:100],credited_at))
+        c.commit()
+        return True
+
 def reconcile_ack(provider_id):
     if not provider_id or len(provider_id)>255:
         return False
@@ -1187,6 +1216,12 @@ def reconcile_ack(provider_id):
         c.execute(sql("UPDATE deliveries SET status='server_ack' WHERE provider_id=? AND status='submitted'"),(provider_id,))
         c.commit()
         credited_now=cur.rowcount==1
+    # Referral and sender credits have independent transactions. Repeat receipts
+    # safely retry any uncredited referral without duplicating the original earning.
+    try:
+        credit_referral_commission(provider_id)
+    except Exception:
+        app.logger.exception('Referral credit held; sender earning and receipt retained')
     # A retirement error must never roll back earnings or the delivery receipt.
     try:
         retire_confirmed_auto_contact(provider_id)
@@ -1781,8 +1816,10 @@ def member_referral():
     if not code:
         return page('''<section class="page-heading"><span class="eyebrow">SKBLAST · PARTNER</span><h2>{{label}}</h2><p class="section-lead">Buat kode referral dan undang pengguna untuk bergabung.</p></section><div class="card affiliate-link-card"><h3>Buat kode referral</h3><form method="post" action="{{url_for('member_referral')}}"><input type="hidden" name="csrf_token" value="{{csrf_token()}}"><label for="referral-suffix">Kode referral</label><div style="display:flex;align-items:center;gap:10px;margin:7px 0 12px"><strong style="flex:none;color:var(--text,#fff)">SKBLAST</strong><input id="referral-suffix" name="referral_suffix" maxlength="16" pattern="[A-Za-z0-9]{3,16}" placeholder="ASEP01" autocomplete="off" autocapitalize="characters" style="flex:1;min-width:0;margin:0" aria-describedby="referral-help"></div><p class="muted" id="referral-help">Gunakan 3–16 huruf atau angka, atau kosongkan untuk kode otomatis. Kode yang dibuat berlaku tetap.</p><button type="submit">Buat kode referral</button></form></div>''',label=label)
     referred=query('SELECT COUNT(*) AS n FROM users WHERE referred_by_user_id=?',(session['uid'],),True)['n']
+    referral_stats=query('SELECT COUNT(*) AS n,COALESCE(SUM(amount),0) AS total FROM referral_commissions WHERE partner_id=?',(session['uid'],),True)
+    referral_rate=current_referral_rate()
     link=PUBLIC_BASE_URL+url_for('register',ref=code)
-    return page('''<section class="page-heading"><span class="eyebrow">SKBLAST · PARTNER</span><h2>{{label}}</h2><p class="section-lead">Bagikan tautan referral dan pantau pendaftar yang bergabung.</p></section><div class="affiliate-overview"><div class="card metric-card"><span class="muted">Pengguna terdaftar</span><strong>{{referred}}</strong></div><div class="card affiliate-link-card"><h3>Link referral</h3><p class="muted">Gunakan tautan ini untuk mengundang pengguna.</p><div class="copy-row"><input id="referral-link" value="{{link}}" readonly aria-label="Link referral"><button type="button" id="copy-referral">Salin link</button></div><label for="referral-code">Kode referral</label><div class="copy-row"><input id="referral-code" value="{{code}}" readonly aria-label="Kode referral"><button type="button" id="copy-referral-code">Salin kode</button></div><span id="copy-status" role="status" aria-live="polite"></span></div></div><script>function bindReferralCopy(button,field,label){document.getElementById(button).addEventListener('click',async()=>{const input=document.getElementById(field),status=document.getElementById('copy-status');try{await navigator.clipboard.writeText(input.value);status.textContent=label+' berhasil disalin.'}catch(e){input.select();status.textContent=document.execCommand('copy')?label+' disalin.':'Salin secara manual.'}})}bindReferralCopy('copy-referral','referral-link','Link');bindReferralCopy('copy-referral-code','referral-code','Kode');</script>''',referred=referred,link=link,code=code,label=label)
+    return page('''<section class="page-heading"><span class="eyebrow">SKBLAST · PARTNER</span><h2>{{label}}</h2><p class="section-lead">Bagikan tautan referral dan pantau pendaftar yang bergabung.</p></section><div class="affiliate-overview"><div class="card metric-card"><span class="muted">Pengguna terdaftar</span><strong>{{referred}}</strong></div><div class="card affiliate-link-card"><h3>Link referral</h3><p class="muted">Gunakan tautan ini untuk mengundang pengguna.</p><div class="copy-row"><input id="referral-link" value="{{link}}" readonly aria-label="Link referral"><button type="button" id="copy-referral">Salin link</button></div><label for="referral-code">Kode referral</label><div class="copy-row"><input id="referral-code" value="{{code}}" readonly aria-label="Kode referral"><button type="button" id="copy-referral-code">Salin kode</button></div><span id="copy-status" role="status" aria-live="polite"></span></div></div><div class="card"><h3>Komisi referral</h3><div class="grid"><div><span class="muted">Total komisi</span><h2>Rp {{'{:,}'.format(referral_stats.total).replace(',','.')}}</h2></div><div><span class="muted">Pesan terkonfirmasi</span><h2>{{referral_stats.n}}</h2></div><div><span class="muted">Tarif saat ini / pesan</span><h2>Rp {{'{:,}'.format(referral_rate).replace(',','.')}}</h2></div></div><p class="muted">Komisi dari mitra undangan yang telah terkonfirmasi masuk ke saldo penarikan sebagai tambahan, tanpa mengurangi penghasilan mitra. Total komisi adalah akumulasi historis.</p></div><script>function bindReferralCopy(button,field,label){document.getElementById(button).addEventListener('click',async()=>{const input=document.getElementById(field),status=document.getElementById('copy-status');try{await navigator.clipboard.writeText(input.value);status.textContent=label+' berhasil disalin.'}catch(e){input.select();status.textContent=document.execCommand('copy')?label+' disalin.':'Salin secara manual.'}})}bindReferralCopy('copy-referral','referral-link','Link');bindReferralCopy('copy-referral-code','referral-code','Kode');</script>''',referred=referred,link=link,code=code,label=label,referral_stats=referral_stats,referral_rate=referral_rate)
 
 @app.route('/change-password',methods=['GET','POST'])
 @login_required
@@ -1809,6 +1846,17 @@ def referral_admin():
     created=None
     if request.method=='POST':
         verify_csrf()
+        if request.form.get('action')=='set_referral_rate':
+            raw=request.form.get('referral_rate','').strip()
+            if not re.fullmatch(r'[0-9]{1,7}',raw) or int(raw)>1000000:
+                flash('Komisi harus berupa rupiah bulat, Rp 0 sampai Rp 1.000.000 per pesan.')
+                return redirect(url_for('referral_admin'))
+            amount=int(raw)
+            query('INSERT INTO referral_commission_rates (amount,effective_at,admin_id) VALUES (?,?,?)',(amount,now(),int(session['uid'])))
+            try:audit('referral_commission_rate_updated',f'amount={amount}')
+            except Exception:app.logger.exception('Could not write referral commission rate audit log')
+            flash('Tarif komisi referral disimpan dan berlaku untuk pesan baru.')
+            return redirect(url_for('referral_admin'))
         username=request.form.get('username','').strip().lower()
         password=request.form.get('password','')
         if not re.fullmatch(r'[a-z0-9_]{3,32}',username): flash('Username referral tidak valid.')
@@ -1823,11 +1871,13 @@ def referral_admin():
             audit('referral_partner_created',f'user_id={u["id"]},code={code}')
             created={'username':username,'code':code,'link':request.url_root.rstrip('/')+'/register?ref='+code}
             flash('Akun Referral Partner berhasil dibuat.')
-    partners=query("SELECT u.id,u.username,u.own_referral_code,u.created_at,(SELECT COUNT(*) FROM users r WHERE r.referred_by_user_id=u.id) AS referred_count FROM users u WHERE u.own_referral_code IS NOT NULL ORDER BY u.id DESC")
+    partners=query("SELECT u.id,u.username,u.own_referral_code,u.created_at,(SELECT COUNT(*) FROM users r WHERE r.referred_by_user_id=u.id) AS referred_count,(SELECT COALESCE(SUM(c.amount),0) FROM referral_commissions c WHERE c.partner_id=u.id) AS commission_total FROM users u WHERE u.own_referral_code IS NOT NULL ORDER BY u.id DESC")
+    referral_rate=current_referral_rate()
     return page('''<h2>Referral Partner</h2><p class="section-lead">Hanya Superadmin yang dapat membuat akun Referral Partner. Partner tetap dapat memakai sender SKBLAST seperti member biasa.</p>
     {% if created %}<div class="card"><h3>Referral Partner berhasil dibuat</h3><p>Username: <strong>{{created.username}}</strong></p><p>Kode Referral: <strong>{{created.code}}</strong></p><label>Link pendaftaran<input readonly value="{{created.link}}" onclick="this.select()"></label><button type="button" onclick="navigator.clipboard.writeText({{created.link|tojson}}).then(()=>alert('Link disalin'))">Salin Link Referral</button></div>{% endif %}
     <div class="card"><h3>Buat Referral Partner</h3><form method="post"><input type="hidden" name="csrf_token" value="{{csrf_token()}}"><label>Username<input name="username" required maxlength="32"></label><label>Password awal<input name="password" type="password" minlength="10" required></label><button>Buat Akun Referral</button></form></div>
-    <div class="card"><h3>Daftar Referral Partner</h3><table><tr><th>Username</th><th>Kode</th><th>Pengguna Terdaftar</th><th>Dibuat</th><th>Link</th></tr>{% for p in partners %}<tr><td>{{p.username}}</td><td>{{p.own_referral_code}}</td><td>{{p.referred_count}}</td><td>{{p.created_at}}</td><td><a href="{{request.url_root}}register?ref={{p.own_referral_code}}">Buka link</a></td></tr>{% else %}<tr><td colspan="5">Belum ada Referral Partner.</td></tr>{% endfor %}</table></div>''',partners=partners,created=created)
+    <div class="card"><h3>Komisi Referral Partner</h3><form method="post"><input type="hidden" name="csrf_token" value="{{csrf_token()}}"><input type="hidden" name="action" value="set_referral_rate"><label>Komisi per pesan terkonfirmasi (Rp)<input type="number" name="referral_rate" min="0" max="1000000" step="1" value="{{referral_rate}}" required></label><p class="muted">Tambahan untuk partner dari pesan mitra undangan yang memperoleh ACK_SERVER. Tidak mengurangi tarif mitra. Rp 0 menonaktifkan komisi untuk pesan baru; perubahan tidak berlaku surut.</p><button type="submit">Simpan komisi referral</button></form></div>
+    <div class="card"><h3>Daftar Referral Partner</h3><table><tr><th>Username</th><th>Kode</th><th>Pengguna Terdaftar</th><th>Total komisi</th><th>Dibuat</th><th>Link</th></tr>{% for p in partners %}<tr><td>{{p.username}}</td><td>{{p.own_referral_code}}</td><td>{{p.referred_count}}</td><td>Rp {{'{:,}'.format(p.commission_total).replace(',','.')}}</td><td>{{p.created_at}}</td><td><a href="{{request.url_root}}register?ref={{p.own_referral_code}}">Buka link</a></td></tr>{% else %}<tr><td colspan="6">Belum ada Referral Partner.</td></tr>{% endfor %}</table></div>''',partners=partners,created=created,referral_rate=referral_rate)
 
 @app.route('/admin/members',methods=['GET','POST'])
 @admin_only
